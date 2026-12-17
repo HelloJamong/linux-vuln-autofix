@@ -3,7 +3,7 @@
 # Rocky Linux 8.10/9.x 보안 취약점 자동 조치 스크립트
 #
 # 설명: 취약점 점검 결과를 바탕으로 자동으로 보안 조치를 수행합니다.
-# 사용법: sudo ./linux_vuln_fix.sh [check_result_file]
+# 사용법: sudo ./linux_vuln_fix.sh [-f check_result_file]
 # 출력: hostname_YYMMDD_hhmmss_fix_result.txt 형식의 조치 결과 파일
 # 버전: 26.06.00
 #===============================================================================
@@ -24,9 +24,12 @@ HOSTNAME=$(hostname)
 DATE=$(date +%y%m%d)
 TIME=$(date +%H%M%S)
 FIX_RESULT_FILE="${HOSTNAME}_${DATE}_${TIME}_fix_result.txt"
-CHECK_SCRIPT="./linux_vuln_check.sh"
+IP_ADDR=$(ip -4 route get 1.1.1.1 2>/dev/null | sed -nE 's/.* src ([0-9.]+).*/\1/p')  # 기본 경로의 IP (패킷 전송 없음)
+IP_ADDR="${IP_ADDR:-$(hostname -I 2>/dev/null | awk '{print $1}')}"
+IP_ADDR="${IP_ADDR:-noip}"
 CHECK_RESULT_FILE=""
 SCRIPT_DIR=$(dirname "$(readlink -f "$0")")
+CHECK_SCRIPT="$SCRIPT_DIR/linux_vuln_check.sh"
 QUIET=false
 NO_COLOR=false
 DRY_RUN=false
@@ -35,7 +38,7 @@ DRY_RUN=false
 OS_ID="unknown"
 OS_VERSION_ID="unknown"
 OS_PRETTY_NAME="unknown"
-OS_MAJOR_VERSION="26.06.00"
+OS_MAJOR_VERSION="unknown"
 CAP_SYSTEMCTL="false"
 CAP_SYSTEMD_RUNTIME="false"
 CAP_AUTHSELECT="false"
@@ -50,6 +53,14 @@ CAP_NETWORK_TOOL="unknown"
 
 # 백업 디렉토리
 BACKUP_DIR="/var/backup/security_fix_${DATE}_${TIME}"
+
+# 점검/조치 공통 기준 (linux_vuln_check.sh와 같은 값을 유지)
+NOLOGIN_ACCOUNTS=(daemon bin sys adm listen nobody noaccess diag operator games gopher)
+DOS_SERVICES=(echo echo-stream echo-dgram discard discard-stream discard-dgram daytime daytime-stream daytime-dgram chargen chargen-stream chargen-dgram)
+UNSAFE_PATH_REGEX="^[[:space:]]*(export[[:space:]]+)?PATH=([\"']?\.?:|.*:\.?(:|[\"']?([[:space:];]|$)))"
+SAMBA_GUEST_REGEX='^[[:space:]]*(guest ok|public)[[:space:]]*=[[:space:]]*(yes|true|1)'
+NFS_ANON_REGEX='^[^#]*anon[ug]id=[0-9]'
+NFS_OPEN_REGEX='\*|everyone|(^|[[:space:]])(0\.0\.0\.0(/0(\.0\.0\.0)?)?|::/0)(\(|[[:space:]]|$)|[[:space:]]\(|^[[:space:]]*[^[:space:]]+([[:space:]]+-[^[:space:]]*)?[[:space:]]*$'
 
 # 조치 통계
 TOTAL_FIXES=0
@@ -91,7 +102,7 @@ check_os_environment() {
     OS_ID="${ID:-unknown}"
     OS_VERSION_ID="${VERSION_ID:-unknown}"
     OS_PRETTY_NAME="${PRETTY_NAME:-${NAME:-unknown}}"
-    OS_MAJOR_VERSION="26.06.00"
+    OS_MAJOR_VERSION="$major_version"
     if [ "$major_version" = "8" ] && [ "$VERSION_ID" != "8.10" ]; then
         echo -e "${RED}[ERROR] Unsupported OS version: $VERSION_ID${NC}"
         echo -e "${RED}[ERROR] This script is designed for Rocky Linux 8.10 or 9.x.${NC}"
@@ -193,7 +204,8 @@ usage() {
 Usage: $0 [OPTIONS]
 
 Options:
-    -f, --file FILE     Use existing check result file (skip new check)
+    -f, --file FILE     Use this check result file (default: latest
+                        result_HOSTNAME_IP_*.txt in the current directory)
     -o, --output FILE   Write remediation result to FILE
     --dry-run           Show planned remediation without changing the system
     -q, --quiet         Suppress progress output
@@ -203,14 +215,15 @@ Options:
 
 Description:
     This script automatically remediates security vulnerabilities based on
-    the vulnerability check results.
+    the vulnerability check results. Only items marked FAIL are changed.
+    If no result file for this host exists, the check script runs first.
 
 Examples:
-    # Run new check and fix
+    # Use the latest check result, or run a new check if there is none
     sudo $0
 
-    # Use existing check result
-    sudo $0 -f hostname_261127_143022_result.txt
+    # Use a specific check result
+    sudo $0 -f result_web01_192.168.0.10_261217.txt
 
 EOF
     exit "$exit_code"
@@ -278,7 +291,7 @@ create_backup_dir() {
         return
     fi
     if [ ! -d "$BACKUP_DIR" ]; then
-        mkdir -p "$BACKUP_DIR"
+        mkdir -p -m 700 "$BACKUP_DIR" || { echo -e "${RED}[ERROR] Cannot create backup directory: $BACKUP_DIR${NC}"; exit 1; }
         [ "$QUIET" = true ] || echo -e "${BLUE}[INFO] Backup directory created: $BACKUP_DIR${NC}"
     fi
 }
@@ -290,8 +303,13 @@ backup_file() {
         [ "$QUIET" = true ] || echo -e "${BLUE}[DRY-RUN] Would back up $file${NC}"
         return
     fi
-    if [ -f "$file" ]; then
-        cp -p "$file" "$BACKUP_DIR/$(basename "$file").bak"
+    # 원본 경로를 유지하고, 이미 백업한 파일은 덮어쓰지 않는다 (최초 원본 보존)
+    local dest="${BACKUP_DIR}${file}"
+    if [ -f "$file" ] && [ ! -e "$dest" ]; then
+        if ! { mkdir -p "$(dirname "$dest")" && cp -p "$file" "$dest"; }; then
+            echo -e "${RED}[ERROR] Backup failed, stopping before any change: $file${NC}"
+            exit 1
+        fi
         [ "$QUIET" = true ] || echo -e "${BLUE}[BACKUP] $file${NC}"
     fi
 }
@@ -362,1503 +380,43 @@ log_fix_result() {
     ((TOTAL_FIXES++))
 }
 
-# 점검 결과에서 FAIL 항목 확인
-is_failed() {
-    local check_id="$1"
-    if [ -z "$CHECK_RESULT_FILE" ] || [ ! -f "$CHECK_RESULT_FILE" ]; then
-        # 점검 결과 파일이 없으면 모든 항목 조치
-        return 0
-    fi
-
-    grep -A 1 "^\[${check_id}\]" "$CHECK_RESULT_FILE" | grep -q "Status: FAIL"
-    return $?
-}
 
 #===============================================================================
-# 조치 함수들 (U-01 ~ U-72)
-#===============================================================================
-
-# U-01: root 계정 원격 접속 제한
-fix_u01() {
-    local check_id="U-01"
-    local check_name="Root Remote Login Restriction"
-
-    if ! is_failed "$check_id"; then
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "Already passed or N/A"
-        return
-    fi
-
-    local sshd_config="/etc/ssh/sshd_config"
-    if [ ! -f "$sshd_config" ]; then
-        log_fix_result "$check_id" "$check_name" "FAILED" "sshd_config not found"
-        return
-    fi
-
-    backup_file "$sshd_config"
-
-    # PermitRootLogin 설정 변경
-    if grep -q "^[[:space:]]*PermitRootLogin" "$sshd_config"; then
-        sed -i 's/^[[:space:]]*PermitRootLogin.*/PermitRootLogin no/' "$sshd_config"
-    else
-        echo "PermitRootLogin no" >> "$sshd_config"
-    fi
-
-    # sshd 재시작
-    systemctl restart sshd
-
-    if [ $? -eq 0 ]; then
-        log_fix_result "$check_id" "$check_name" "SUCCESS" "PermitRootLogin set to no, sshd restarted"
-    else
-        log_fix_result "$check_id" "$check_name" "FAILED" "Failed to restart sshd"
-    fi
-}
-
-# U-02: 패스워드 복잡도 설정
-fix_u02() {
-    local check_id="U-02"
-    local check_name="Password Complexity Policy"
-
-    if ! is_failed "$check_id"; then
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "Already passed or N/A"
-        return
-    fi
-
-    local pwquality_conf="/etc/security/pwquality.conf"
-    if [ ! -f "$pwquality_conf" ]; then
-        log_fix_result "$check_id" "$check_name" "FAILED" "pwquality.conf not found"
-        return
-    fi
-
-    backup_file "$pwquality_conf"
-
-    # 패스워드 복잡도 설정
-    sed -i '/^[[:space:]]*minlen/d' "$pwquality_conf"
-    sed -i '/^[[:space:]]*dcredit/d' "$pwquality_conf"
-    sed -i '/^[[:space:]]*ucredit/d' "$pwquality_conf"
-    sed -i '/^[[:space:]]*lcredit/d' "$pwquality_conf"
-    sed -i '/^[[:space:]]*ocredit/d' "$pwquality_conf"
-
-    cat >> "$pwquality_conf" << 'EOF'
-
-# Password complexity requirements
-minlen = 8
-dcredit = -1
-ucredit = -1
-lcredit = -1
-ocredit = -1
-EOF
-
-    log_fix_result "$check_id" "$check_name" "SUCCESS" "Password complexity policy configured"
-}
-
-# U-03: 계정 잠금 임계값 설정
-fix_u03() {
-    local check_id="U-03"
-    local check_name="Account Lockout Policy"
-
-    if ! is_failed "$check_id"; then
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "Already passed or N/A"
-        return
-    fi
-
-    local faillock_conf="/etc/security/faillock.conf"
-    if [ ! -f "$faillock_conf" ]; then
-        log_fix_result "$check_id" "$check_name" "FAILED" "faillock.conf not found"
-        return
-    fi
-
-    backup_file "$faillock_conf"
-
-    # 계정 잠금 설정
-    sed -i '/^[[:space:]]*deny/d' "$faillock_conf"
-    sed -i '/^[[:space:]]*unlock_time/d' "$faillock_conf"
-
-    cat >> "$faillock_conf" << 'EOF'
-
-# Account lockout policy
-deny = 5
-unlock_time = 600
-EOF
-
-    log_fix_result "$check_id" "$check_name" "SUCCESS" "Account lockout policy configured (5 attempts, 600s unlock time)"
-}
-
-# U-04: 패스워드 파일 보호
-fix_u04() {
-    local check_id="U-04"
-    local check_name="Password File Protection"
-
-    if ! is_failed "$check_id"; then
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "Already passed or N/A"
-        return
-    fi
-
-    # /etc/passwd 권한 설정
-    chmod 644 /etc/passwd
-    chown root:root /etc/passwd
-
-    # /etc/shadow 권한 설정
-    if [ -f /etc/shadow ]; then
-        chmod 000 /etc/shadow
-        chown root:root /etc/shadow
-    fi
-
-    log_fix_result "$check_id" "$check_name" "SUCCESS" "Password file permissions set correctly"
-}
-
-# U-05: root 외 UID 0 금지
-fix_u05() {
-    local check_id="U-05"
-    local check_name="Root UID Uniqueness"
-
-    if ! is_failed "$check_id"; then
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "Already passed or N/A"
-        return
-    fi
-
-    # UID 0인 계정 찾기 (root 제외)
-    local uid0_accounts=$(awk -F: '$3 == 0 && $1 != "root" {print $1}' /etc/passwd)
-
-    if [ -z "$uid0_accounts" ]; then
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "No UID 0 accounts found (except root)"
-        return
-    fi
-
-    # 수동 조치 필요 (자동 삭제는 위험)
-    log_fix_result "$check_id" "$check_name" "FAILED" "Manual intervention required. UID 0 accounts found: $uid0_accounts"
-}
-
-# U-06: 파일 및 디렉토리 소유자 설정
-fix_u06() {
-    local check_id="U-06"
-    local check_name="File and Directory Ownership"
-
-    if ! is_failed "$check_id"; then
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "Already passed or N/A"
-        return
-    fi
-
-    # 소유자가 없는 파일 찾기 및 root로 변경
-    local ownerless_files=$(find / -xdev \( -nouser -o -nogroup \) -print 2>/dev/null | head -20)
-
-    if [ -z "$ownerless_files" ]; then
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "No ownerless files found"
-        return
-    fi
-
-    # 수동 조치 권장 (자동으로 root 소유권 부여는 위험할 수 있음)
-    log_fix_result "$check_id" "$check_name" "FAILED" "Manual intervention required. Found ownerless files (first 20 shown in check result)"
-}
-
-# U-07: /etc/passwd 파일 소유자 및 권한 설정
-fix_u07() {
-    local check_id="U-07"
-    local check_name="/etc/passwd Permission"
-
-    if ! is_failed "$check_id"; then
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "Already passed or N/A"
-        return
-    fi
-
-    chmod 644 /etc/passwd
-    chown root:root /etc/passwd
-
-    log_fix_result "$check_id" "$check_name" "SUCCESS" "/etc/passwd permissions set to 644, owner set to root"
-}
-
-# U-08: /etc/shadow 파일 소유자 및 권한 설정
-fix_u08() {
-    local check_id="U-08"
-    local check_name="/etc/shadow Permission"
-
-    if ! is_failed "$check_id"; then
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "Already passed or N/A"
-        return
-    fi
-
-    if [ -f /etc/shadow ]; then
-        chmod 000 /etc/shadow
-        chown root:root /etc/shadow
-        log_fix_result "$check_id" "$check_name" "SUCCESS" "/etc/shadow permissions set to 000, owner set to root"
-    else
-        log_fix_result "$check_id" "$check_name" "FAILED" "/etc/shadow not found"
-    fi
-}
-
-# U-09: /etc/hosts 파일 소유자 및 권한 설정
-fix_u09() {
-    local check_id="U-09"
-    local check_name="/etc/hosts Permission"
-
-    if ! is_failed "$check_id"; then
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "Already passed or N/A"
-        return
-    fi
-
-    chmod 644 /etc/hosts
-    chown root:root /etc/hosts
-
-    log_fix_result "$check_id" "$check_name" "SUCCESS" "/etc/hosts permissions set to 644, owner set to root"
-}
-
-# U-10: /etc/xinetd.conf 파일 소유자 및 권한 설정
-fix_u10() {
-    local check_id="U-10"
-    local check_name="/etc/xinetd.conf Permission"
-
-    if ! is_failed "$check_id"; then
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "Already passed or N/A"
-        return
-    fi
-
-    if [ -f /etc/xinetd.conf ]; then
-        chmod 644 /etc/xinetd.conf
-        chown root:root /etc/xinetd.conf
-        log_fix_result "$check_id" "$check_name" "SUCCESS" "/etc/xinetd.conf permissions set to 644, owner set to root"
-    else
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "/etc/xinetd.conf does not exist"
-    fi
-}
-
-# U-11: /etc/syslog.conf 파일 소유자 및 권한 설정
-fix_u11() {
-    local check_id="U-11"
-    local check_name="Syslog Config Permission"
-
-    if ! is_failed "$check_id"; then
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "Already passed or N/A"
-        return
-    fi
-
-    local fixed=0
-
-    if [ -f /etc/rsyslog.conf ]; then
-        chmod 644 /etc/rsyslog.conf
-        chown root:root /etc/rsyslog.conf
-        fixed=1
-    fi
-
-    if [ -f /etc/syslog.conf ]; then
-        chmod 644 /etc/syslog.conf
-        chown root:root /etc/syslog.conf
-        fixed=1
-    fi
-
-    if [ $fixed -eq 1 ]; then
-        log_fix_result "$check_id" "$check_name" "SUCCESS" "Syslog config permissions set to 644, owner set to root"
-    else
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "No syslog config files found"
-    fi
-}
-
-# U-12: /etc/services 파일 소유자 및 권한 설정
-fix_u12() {
-    local check_id="U-12"
-    local check_name="/etc/services Permission"
-
-    if ! is_failed "$check_id"; then
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "Already passed or N/A"
-        return
-    fi
-
-    chmod 644 /etc/services
-    chown root:root /etc/services
-
-    log_fix_result "$check_id" "$check_name" "SUCCESS" "/etc/services permissions set to 644, owner set to root"
-}
-
-# U-13: SUID, SGID 설정 파일 점검
-fix_u13() {
-    local check_id="U-13"
-    local check_name="SUID/SGID Files Check"
-
-    if ! is_failed "$check_id"; then
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "Already passed or N/A"
-        return
-    fi
-
-    # 수동 조치 필요 (SUID/SGID 파일 자동 제거는 위험)
-    log_fix_result "$check_id" "$check_name" "FAILED" "Manual intervention required. Review SUID/SGID files and remove unnecessary ones"
-}
-
-# U-14: 사용자, 시스템 시작파일 및 환경파일 소유자 및 권한 설정
-fix_u14() {
-    local check_id="U-14"
-    local check_name="User Startup Files Permission"
-
-    if ! is_failed "$check_id"; then
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "Already passed or N/A"
-        return
-    fi
-
-    # /etc/profile 권한 설정
-    if [ -f /etc/profile ]; then
-        chmod 644 /etc/profile
-        chown root:root /etc/profile
-    fi
-
-    # /etc/bashrc 권한 설정
-    if [ -f /etc/bashrc ]; then
-        chmod 644 /etc/bashrc
-        chown root:root /etc/bashrc
-    fi
-
-    # /etc/environment 권한 설정
-    if [ -f /etc/environment ]; then
-        chmod 644 /etc/environment
-        chown root:root /etc/environment
-    fi
-
-    log_fix_result "$check_id" "$check_name" "SUCCESS" "System startup files permissions set correctly"
-}
-
-# U-15: world writable 파일 점검
-fix_u15() {
-    local check_id="U-15"
-    local check_name="World Writable Files Check"
-
-    if ! is_failed "$check_id"; then
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "Already passed or N/A"
-        return
-    fi
-
-    # 수동 조치 필요 (world writable 파일 자동 변경은 위험)
-    log_fix_result "$check_id" "$check_name" "FAILED" "Manual intervention required. Review world writable files and adjust permissions"
-}
-
-# U-16: /dev 디렉토리 내 존재하지 않는 device 파일 점검
-fix_u16() {
-    local check_id="U-16"
-    local check_name="Unusual Device Files Check"
-
-    if ! is_failed "$check_id"; then
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "Already passed or N/A"
-        return
-    fi
-
-    # 수동 조치 필요
-    log_fix_result "$check_id" "$check_name" "FAILED" "Manual intervention required. Review unusual device files in /dev"
-}
-
-# U-17: $HOME/.rhosts, hosts.equiv 사용 금지
-fix_u17() {
-    local check_id="U-17"
-    local check_name="Rhosts and hosts.equiv Check"
-
-    if ! is_failed "$check_id"; then
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "Already passed or N/A"
-        return
-    fi
-
-    # /etc/hosts.equiv 삭제
-    if [ -f /etc/hosts.equiv ]; then
-        backup_file /etc/hosts.equiv
-        rm -f /etc/hosts.equiv
-    fi
-
-    # 사용자 홈 디렉토리의 .rhosts 파일 삭제
-    for home_dir in /home/*; do
-        if [ -f "$home_dir/.rhosts" ]; then
-            backup_file "$home_dir/.rhosts"
-            rm -f "$home_dir/.rhosts"
-        fi
-    done
-
-    if [ -f /root/.rhosts ]; then
-        backup_file /root/.rhosts
-        rm -f /root/.rhosts
-    fi
-
-    log_fix_result "$check_id" "$check_name" "SUCCESS" "Removed rhosts and hosts.equiv files"
-}
-
-# U-18: 접속 IP 및 포트 제한
-fix_u18() {
-    local check_id="U-18"
-    local check_name="Network Access Control"
-
-    if ! is_failed "$check_id"; then
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "Already passed or N/A"
-        return
-    fi
-
-    # 수동 조치 필요 (방화벽 규칙은 환경에 따라 다름)
-    log_fix_result "$check_id" "$check_name" "FAILED" "Manual intervention required. Configure firewall rules based on requirements"
-}
-
-# U-19: Finger 서비스 비활성화
-fix_u19() {
-    local check_id="U-19"
-    local check_name="Finger Service Disable"
-
-    if ! is_failed "$check_id"; then
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "Already passed or N/A"
-        return
-    fi
-
-    # finger 서비스 중지 및 비활성화
-    systemctl stop finger 2>/dev/null
-    systemctl disable finger 2>/dev/null
-
-    log_fix_result "$check_id" "$check_name" "SUCCESS" "Finger service disabled"
-}
-
-# U-20: Anonymous FTP 비활성화
-fix_u20() {
-    local check_id="U-20"
-    local check_name="Anonymous FTP Disable"
-
-    if ! is_failed "$check_id"; then
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "Already passed or N/A"
-        return
-    fi
-
-    # vsftpd 설정 파일 수정
-    local vsftpd_conf="/etc/vsftpd/vsftpd.conf"
-    if [ -f "$vsftpd_conf" ]; then
-        backup_file "$vsftpd_conf"
-        sed -i 's/^anonymous_enable=YES/anonymous_enable=NO/' "$vsftpd_conf"
-        systemctl restart vsftpd 2>/dev/null
-        log_fix_result "$check_id" "$check_name" "SUCCESS" "Anonymous FTP disabled"
-    else
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "vsftpd not installed"
-    fi
-}
-
-# U-21: r 계열 서비스 비활성화
-fix_u21() {
-    local check_id="U-21"
-    local check_name="R-services Disable"
-
-    if ! is_failed "$check_id"; then
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "Already passed or N/A"
-        return
-    fi
-
-    # r 계열 서비스 비활성화
-    for service in rsh rlogin rexec; do
-        systemctl stop $service 2>/dev/null
-        systemctl disable $service 2>/dev/null
-    done
-
-    log_fix_result "$check_id" "$check_name" "SUCCESS" "R-services disabled"
-}
-
-# U-22: cron 파일 소유자 및 권한 설정
-fix_u22() {
-    local check_id="U-22"
-    local check_name="Cron Files Permission"
-
-    if ! is_failed "$check_id"; then
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "Already passed or N/A"
-        return
-    fi
-
-    # cron 관련 파일 권한 설정
-    if [ -f /etc/crontab ]; then
-        chmod 640 /etc/crontab
-        chown root:root /etc/crontab
-    fi
-
-    for dir in /etc/cron.d /etc/cron.daily /etc/cron.hourly /etc/cron.monthly /etc/cron.weekly; do
-        if [ -d "$dir" ]; then
-            chmod 640 "$dir"/*  2>/dev/null
-            chown root:root "$dir"/* 2>/dev/null
-        fi
-    done
-
-    log_fix_result "$check_id" "$check_name" "SUCCESS" "Cron files permissions set correctly"
-}
-
-# U-23: DoS 공격에 취약한 서비스 비활성화
-fix_u23() {
-    local check_id="U-23"
-    local check_name="DoS Vulnerable Services Disable"
-
-    if ! is_failed "$check_id"; then
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "Already passed or N/A"
-        return
-    fi
-
-    # DoS 취약 서비스 비활성화
-    for service in echo discard daytime chargen; do
-        systemctl stop $service 2>/dev/null
-        systemctl disable $service 2>/dev/null
-    done
-
-    log_fix_result "$check_id" "$check_name" "SUCCESS" "DoS vulnerable services disabled"
-}
-
-# U-24: NFS 서비스 비활성화
-fix_u24() {
-    local check_id="U-24"
-    local check_name="NFS Service Disable"
-
-    if ! is_failed "$check_id"; then
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "Already passed or N/A"
-        return
-    fi
-
-    # NFS 관련 서비스 비활성화
-    for service in nfs-server nfs-client rpcbind; do
-        systemctl stop $service 2>/dev/null
-        systemctl disable $service 2>/dev/null
-    done
-
-    log_fix_result "$check_id" "$check_name" "SUCCESS" "NFS services disabled"
-}
-
-# U-25: NFS 접근 통제
-fix_u25() {
-    local check_id="U-25"
-    local check_name="NFS Access Control"
-
-    if ! is_failed "$check_id"; then
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "Already passed or N/A"
-        return
-    fi
-
-    # 수동 조치 필요 (/etc/exports 설정은 환경에 따라 다름)
-    log_fix_result "$check_id" "$check_name" "FAILED" "Manual intervention required. Configure /etc/exports with proper access controls"
-}
-
-# U-26: automountd 제거
-fix_u26() {
-    local check_id="U-26"
-    local check_name="Automountd Disable"
-
-    if ! is_failed "$check_id"; then
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "Already passed or N/A"
-        return
-    fi
-
-    systemctl stop autofs 2>/dev/null
-    systemctl disable autofs 2>/dev/null
-
-    log_fix_result "$check_id" "$check_name" "SUCCESS" "Automountd disabled"
-}
-
-# U-27: RPC 서비스 확인
-fix_u27() {
-    local check_id="U-27"
-    local check_name="RPC Services Check"
-
-    if ! is_failed "$check_id"; then
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "Already passed or N/A"
-        return
-    fi
-
-    # 불필요한 RPC 서비스 비활성화
-    systemctl stop rpcbind 2>/dev/null
-    systemctl disable rpcbind 2>/dev/null
-
-    log_fix_result "$check_id" "$check_name" "SUCCESS" "RPC services disabled"
-}
-
-# U-28: NIS, NIS+ 점검
-fix_u28() {
-    local check_id="U-28"
-    local check_name="NIS/NIS+ Disable"
-
-    if ! is_failed "$check_id"; then
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "Already passed or N/A"
-        return
-    fi
-
-    # NIS 서비스 비활성화
-    for service in ypserv ypbind; do
-        systemctl stop $service 2>/dev/null
-        systemctl disable $service 2>/dev/null
-    done
-
-    log_fix_result "$check_id" "$check_name" "SUCCESS" "NIS/NIS+ services disabled"
-}
-
-# U-29: tftp, talk 서비스 비활성화
-fix_u29() {
-    local check_id="U-29"
-    local check_name="TFTP/Talk Services Disable"
-
-    if ! is_failed "$check_id"; then
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "Already passed or N/A"
-        return
-    fi
-
-    # tftp, talk 서비스 비활성화
-    for service in tftp talk ntalk; do
-        systemctl stop $service 2>/dev/null
-        systemctl disable $service 2>/dev/null
-    done
-
-    log_fix_result "$check_id" "$check_name" "SUCCESS" "TFTP/Talk services disabled"
-}
-
-# U-30: Sendmail 버전 점검
-fix_u30() {
-    local check_id="U-30"
-    local check_name="Sendmail Version Check"
-
-    if ! is_failed "$check_id"; then
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "Already passed or N/A"
-        return
-    fi
-
-    # 수동 조치 필요 (버전 업데이트)
-    log_fix_result "$check_id" "$check_name" "FAILED" "Manual intervention required. Update sendmail to the latest version"
-}
-
-# U-31: 스팸 메일 릴레이 제한
-fix_u31() {
-    local check_id="U-31"
-    local check_name="Mail Relay Restriction"
-
-    if ! is_failed "$check_id"; then
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "Already passed or N/A"
-        return
-    fi
-
-    # 수동 조치 필요 (메일 서버 설정은 환경에 따라 다름)
-    log_fix_result "$check_id" "$check_name" "FAILED" "Manual intervention required. Configure mail server to prevent relay"
-}
-
-# U-32: 일반사용자의 Sendmail 실행 방지
-fix_u32() {
-    local check_id="U-32"
-    local check_name="Sendmail Execution Restriction"
-
-    if ! is_failed "$check_id"; then
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "Already passed or N/A"
-        return
-    fi
-
-    # sendmail 실행 파일 권한 변경
-    if [ -f /usr/sbin/sendmail ]; then
-        chmod 4750 /usr/sbin/sendmail
-        chown root:mail /usr/sbin/sendmail
-        log_fix_result "$check_id" "$check_name" "SUCCESS" "Sendmail execution restricted"
-    else
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "Sendmail not installed"
-    fi
-}
-
-# U-33: DNS 보안 버전 패치
-fix_u33() {
-    local check_id="U-33"
-    local check_name="DNS Version Check"
-
-    if ! is_failed "$check_id"; then
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "Already passed or N/A"
-        return
-    fi
-
-    # 수동 조치 필요 (DNS 버전 업데이트)
-    log_fix_result "$check_id" "$check_name" "FAILED" "Manual intervention required. Update DNS software to the latest version"
-}
-
-# U-34: DNS Zone Transfer 설정
-fix_u34() {
-    local check_id="U-34"
-    local check_name="DNS Zone Transfer Restriction"
-
-    if ! is_failed "$check_id"; then
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "Already passed or N/A"
-        return
-    fi
-
-    # 수동 조치 필요 (DNS 설정은 환경에 따라 다름)
-    log_fix_result "$check_id" "$check_name" "FAILED" "Manual intervention required. Configure DNS zone transfer restrictions"
-}
-
-# U-35: 웹서비스 디렉토리 리스팅 제거
-fix_u35() {
-    local check_id="U-35"
-    local check_name="Web Directory Listing Disable"
-
-    if ! is_failed "$check_id"; then
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "Already passed or N/A"
-        return
-    fi
-
-    # Apache 설정 파일 수정
-    local httpd_conf="/etc/httpd/conf/httpd.conf"
-    if [ -f "$httpd_conf" ]; then
-        backup_file "$httpd_conf"
-        sed -i 's/Options Indexes/Options -Indexes/' "$httpd_conf"
-        systemctl restart httpd 2>/dev/null
-        log_fix_result "$check_id" "$check_name" "SUCCESS" "Web directory listing disabled"
-    else
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "Apache not installed"
-    fi
-}
-
-# U-36: 웹서비스 웹 프로세스 권한 제한
-fix_u36() {
-    local check_id="U-36"
-    local check_name="Web Process User Restriction"
-
-    if ! is_failed "$check_id"; then
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "Already passed or N/A"
-        return
-    fi
-
-    # 수동 조치 필요 (웹 서버 사용자 설정)
-    log_fix_result "$check_id" "$check_name" "FAILED" "Manual intervention required. Ensure web server runs as non-root user"
-}
-
-# U-37: 웹서비스 상위 디렉토리 접근 금지
-fix_u37() {
-    local check_id="U-37"
-    local check_name="Web Parent Directory Access Disable"
-
-    if ! is_failed "$check_id"; then
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "Already passed or N/A"
-        return
-    fi
-
-    # Apache 설정 파일 수정
-    local httpd_conf="/etc/httpd/conf/httpd.conf"
-    if [ -f "$httpd_conf" ]; then
-        backup_file "$httpd_conf"
-        sed -i 's/AllowOverride All/AllowOverride None/' "$httpd_conf"
-        systemctl restart httpd 2>/dev/null
-        log_fix_result "$check_id" "$check_name" "SUCCESS" "Web parent directory access disabled"
-    else
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "Apache not installed"
-    fi
-}
-
-# U-38: 웹서비스 불필요한 파일 제거
-fix_u38() {
-    local check_id="U-38"
-    local check_name="Web Unnecessary Files Removal"
-
-    if ! is_failed "$check_id"; then
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "Already passed or N/A"
-        return
-    fi
-
-    # 수동 조치 필요 (매뉴얼, 샘플 파일 제거)
-    log_fix_result "$check_id" "$check_name" "FAILED" "Manual intervention required. Remove unnecessary manual and sample files"
-}
-
-# U-39: 웹서비스 링크 사용 금지
-fix_u39() {
-    local check_id="U-39"
-    local check_name="Web Symbolic Link Disable"
-
-    if ! is_failed "$check_id"; then
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "Already passed or N/A"
-        return
-    fi
-
-    # Apache 설정 파일 수정
-    local httpd_conf="/etc/httpd/conf/httpd.conf"
-    if [ -f "$httpd_conf" ]; then
-        backup_file "$httpd_conf"
-        sed -i 's/Options FollowSymLinks/Options -FollowSymLinks/' "$httpd_conf"
-        systemctl restart httpd 2>/dev/null
-        log_fix_result "$check_id" "$check_name" "SUCCESS" "Web symbolic links disabled"
-    else
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "Apache not installed"
-    fi
-}
-
-# U-40: 웹서비스 파일 업로드 및 다운로드 제한
-fix_u40() {
-    local check_id="U-40"
-    local check_name="Web File Upload/Download Restriction"
-
-    if ! is_failed "$check_id"; then
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "Already passed or N/A"
-        return
-    fi
-
-    # 수동 조치 필요 (파일 크기 제한 설정)
-    log_fix_result "$check_id" "$check_name" "FAILED" "Manual intervention required. Configure file upload/download size limits"
-}
-
-# U-41: 웹서비스 웹 로그 파일 관리
-fix_u41() {
-    local check_id="U-41"
-    local check_name="Web Log Management"
-
-    if ! is_failed "$check_id"; then
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "Already passed or N/A"
-        return
-    fi
-
-    # 수동 조치 필요 (로그 로테이션 설정)
-    log_fix_result "$check_id" "$check_name" "FAILED" "Manual intervention required. Configure web log rotation"
-}
-
-# U-42: 웹서비스 웹 프로세스 및 파일 권한 제한
-fix_u42() {
-    local check_id="U-42"
-    local check_name="Web Process and File Permission"
-
-    if ! is_failed "$check_id"; then
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "Already passed or N/A"
-        return
-    fi
-
-    # 웹 디렉토리 권한 설정
-    local web_dir="/var/www/html"
-    if [ -d "$web_dir" ]; then
-        find "$web_dir" -type d -exec chmod 755 {} \;
-        find "$web_dir" -type f -exec chmod 644 {} \;
-        log_fix_result "$check_id" "$check_name" "SUCCESS" "Web directory permissions set correctly"
-    else
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "Web directory not found"
-    fi
-}
-
-# U-43: 최신 보안패치 및 벤더 권고사항 적용
-fix_u43() {
-    local check_id="U-43"
-    local check_name="Security Patches Update"
-
-    if ! is_failed "$check_id"; then
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "Already passed or N/A"
-        return
-    fi
-
-    # 수동 조치 권장 (자동 업데이트는 위험할 수 있음)
-    log_fix_result "$check_id" "$check_name" "FAILED" "Manual intervention required. Apply latest security patches (dnf update)"
-}
-
-# U-44: 로그의 정기적 검토 및 보고
-fix_u44() {
-    local check_id="U-44"
-    local check_name="Log Review Configuration"
-
-    if ! is_failed "$check_id"; then
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "Already passed or N/A"
-        return
-    fi
-
-    # 수동 조치 필요 (로그 검토 정책 수립)
-    log_fix_result "$check_id" "$check_name" "FAILED" "Manual intervention required. Establish log review policy"
-}
-
-# U-45: 정책에 따른 시스템 로깅 설정
-fix_u45() {
-    local check_id="U-45"
-    local check_name="System Logging Configuration"
-
-    if ! is_failed "$check_id"; then
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "Already passed or N/A"
-        return
-    fi
-
-    # rsyslog 활성화
-    systemctl enable rsyslog
-    systemctl start rsyslog
-
-    log_fix_result "$check_id" "$check_name" "SUCCESS" "System logging enabled"
-}
-
-# U-46: 원격 로그 서버 설정
-fix_u46() {
-    local check_id="U-46"
-    local check_name="Remote Log Server Configuration"
-
-    if ! is_failed "$check_id"; then
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "Already passed or N/A"
-        return
-    fi
-
-    # 수동 조치 필요 (원격 로그 서버 정보 필요)
-    log_fix_result "$check_id" "$check_name" "FAILED" "Manual intervention required. Configure remote log server"
-}
-
-# U-47: 정책에 따른 시스템 로그 기록
-fix_u47() {
-    local check_id="U-47"
-    local check_name="System Log Recording Policy"
-
-    if ! is_failed "$check_id"; then
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "Already passed or N/A"
-        return
-    fi
-
-    # rsyslog 설정 확인 및 활성화
-    systemctl enable rsyslog
-    systemctl start rsyslog
-
-    log_fix_result "$check_id" "$check_name" "SUCCESS" "System logging service enabled"
-}
-
-# U-48: 로그 파일 접근 권한 설정
-fix_u48() {
-    local check_id="U-48"
-    local check_name="Log File Permission"
-
-    if ! is_failed "$check_id"; then
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "Already passed or N/A"
-        return
-    fi
-
-    # 로그 파일 권한 설정
-    if [ -d /var/log ]; then
-        chmod 640 /var/log/messages 2>/dev/null
-        chmod 640 /var/log/secure 2>/dev/null
-        chmod 640 /var/log/maillog 2>/dev/null
-        chmod 640 /var/log/cron 2>/dev/null
-        log_fix_result "$check_id" "$check_name" "SUCCESS" "Log file permissions set to 640"
-    else
-        log_fix_result "$check_id" "$check_name" "FAILED" "/var/log directory not found"
-    fi
-}
-
-# U-49: su 명령어 접근 제한
-fix_u49() {
-    local check_id="U-49"
-    local check_name="SU Command Restriction"
-
-    if ! is_failed "$check_id"; then
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "Already passed or N/A"
-        return
-    fi
-
-    # wheel 그룹에 su 제한
-    local pam_su="/etc/pam.d/su"
-    if [ -f "$pam_su" ]; then
-        backup_file "$pam_su"
-
-        # auth required pam_wheel.so use_uid 라인이 없으면 추가
-        if ! grep -q "^auth.*required.*pam_wheel.so.*use_uid" "$pam_su"; then
-            sed -i '/^#auth.*required.*pam_wheel.so.*use_uid/a auth required pam_wheel.so use_uid' "$pam_su"
-            log_fix_result "$check_id" "$check_name" "SUCCESS" "SU command restricted to wheel group"
-        else
-            log_fix_result "$check_id" "$check_name" "SKIPPED" "SU restriction already configured"
-        fi
-    else
-        log_fix_result "$check_id" "$check_name" "FAILED" "/etc/pam.d/su not found"
-    fi
-}
-
-# U-50: 패스워드 최소 길이 설정
-fix_u50() {
-    local check_id="U-50"
-    local check_name="Password Minimum Length"
-
-    if ! is_failed "$check_id"; then
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "Already passed or N/A"
-        return
-    fi
-
-    local pwquality_conf="/etc/security/pwquality.conf"
-    if [ -f "$pwquality_conf" ]; then
-        backup_file "$pwquality_conf"
-        sed -i '/^[[:space:]]*minlen/d' "$pwquality_conf"
-        echo "minlen = 8" >> "$pwquality_conf"
-        log_fix_result "$check_id" "$check_name" "SUCCESS" "Password minimum length set to 8"
-    else
-        log_fix_result "$check_id" "$check_name" "FAILED" "pwquality.conf not found"
-    fi
-}
-
-# U-51: 패스워드 최대 사용 기간 설정
-fix_u51() {
-    local check_id="U-51"
-    local check_name="Password Maximum Age"
-
-    if ! is_failed "$check_id"; then
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "Already passed or N/A"
-        return
-    fi
-
-    local login_defs="/etc/login.defs"
-    if [ -f "$login_defs" ]; then
-        backup_file "$login_defs"
-        sed -i 's/^PASS_MAX_DAYS.*/PASS_MAX_DAYS 90/' "$login_defs"
-        log_fix_result "$check_id" "$check_name" "SUCCESS" "Password maximum age set to 90 days"
-    else
-        log_fix_result "$check_id" "$check_name" "FAILED" "login.defs not found"
-    fi
-}
-
-# U-52: 패스워드 최소 사용 기간 설정
-fix_u52() {
-    local check_id="U-52"
-    local check_name="Password Minimum Age"
-
-    if ! is_failed "$check_id"; then
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "Already passed or N/A"
-        return
-    fi
-
-    local login_defs="/etc/login.defs"
-    if [ -f "$login_defs" ]; then
-        backup_file "$login_defs"
-        sed -i 's/^PASS_MIN_DAYS.*/PASS_MIN_DAYS 1/' "$login_defs"
-        log_fix_result "$check_id" "$check_name" "SUCCESS" "Password minimum age set to 1 day"
-    else
-        log_fix_result "$check_id" "$check_name" "FAILED" "login.defs not found"
-    fi
-}
-
-# U-53: 불필요한 계정 제거
-fix_u53() {
-    local check_id="U-53"
-    local check_name="Unnecessary Accounts Removal"
-
-    if ! is_failed "$check_id"; then
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "Already passed or N/A"
-        return
-    fi
-
-    # 수동 조치 필요 (계정 삭제는 신중해야 함)
-    log_fix_result "$check_id" "$check_name" "FAILED" "Manual intervention required. Review and remove unnecessary accounts"
-}
-
-# U-54: 관리자 그룹에 최소한의 계정 포함
-fix_u54() {
-    local check_id="U-54"
-    local check_name="Admin Group Minimization"
-
-    if ! is_failed "$check_id"; then
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "Already passed or N/A"
-        return
-    fi
-
-    # 수동 조치 필요
-    log_fix_result "$check_id" "$check_name" "FAILED" "Manual intervention required. Review admin group membership"
-}
-
-# U-55: 계정이 존재하지 않는 GID 금지
-fix_u55() {
-    local check_id="U-55"
-    local check_name="Invalid GID Check"
-
-    if ! is_failed "$check_id"; then
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "Already passed or N/A"
-        return
-    fi
-
-    # 수동 조치 필요
-    log_fix_result "$check_id" "$check_name" "FAILED" "Manual intervention required. Remove invalid GIDs from /etc/group"
-}
-
-# U-56: 동일한 UID 금지
-fix_u56() {
-    local check_id="U-56"
-    local check_name="Duplicate UID Check"
-
-    if ! is_failed "$check_id"; then
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "Already passed or N/A"
-        return
-    fi
-
-    # 수동 조치 필요 (UID 변경은 신중해야 함)
-    log_fix_result "$check_id" "$check_name" "FAILED" "Manual intervention required. Resolve duplicate UIDs"
-}
-
-# U-57: 사용자 shell 점검
-fix_u57() {
-    local check_id="U-57"
-    local check_name="User Shell Check"
-
-    if ! is_failed "$check_id"; then
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "Already passed or N/A"
-        return
-    fi
-
-    # 수동 조치 필요
-    log_fix_result "$check_id" "$check_name" "FAILED" "Manual intervention required. Review user shells in /etc/passwd"
-}
-
-# U-58: Session Timeout 설정
-fix_u58() {
-    local check_id="U-58"
-    local check_name="Session Timeout Configuration"
-
-    if ! is_failed "$check_id"; then
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "Already passed or N/A"
-        return
-    fi
-
-    # /etc/profile에 TMOUT 설정
-    local profile="/etc/profile"
-    if [ -f "$profile" ]; then
-        backup_file "$profile"
-
-        if ! grep -q "^TMOUT=" "$profile"; then
-            echo "TMOUT=600" >> "$profile"
-            echo "export TMOUT" >> "$profile"
-            log_fix_result "$check_id" "$check_name" "SUCCESS" "Session timeout set to 600 seconds"
-        else
-            log_fix_result "$check_id" "$check_name" "SKIPPED" "Session timeout already configured"
-        fi
-    else
-        log_fix_result "$check_id" "$check_name" "FAILED" "/etc/profile not found"
-    fi
-}
-
-# U-59: Firewall 설정
-fix_u59() {
-    local check_id="U-59"
-    local check_name="Firewall Configuration"
-
-    if ! is_failed "$check_id"; then
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "Already passed or N/A"
-        return
-    fi
-
-    # firewalld 활성화
-    systemctl enable firewalld
-    systemctl start firewalld
-
-    if [ $? -eq 0 ]; then
-        log_fix_result "$check_id" "$check_name" "SUCCESS" "Firewall enabled"
-    else
-        log_fix_result "$check_id" "$check_name" "FAILED" "Failed to enable firewall"
-    fi
-}
-
-# U-60: 패스워드 암호화 저장
-fix_u60() {
-    local check_id="U-60"
-    local check_name="Password Encryption"
-
-    if ! is_failed "$check_id"; then
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "Already passed or N/A"
-        return
-    fi
-
-    # SHA512 암호화 설정
-    authselect select sssd with-sha512 --force 2>/dev/null
-
-    log_fix_result "$check_id" "$check_name" "SUCCESS" "Password encryption configured"
-}
-
-# U-61: 패스워드 재사용 제한
-fix_u61() {
-    local check_id="U-61"
-    local check_name="Password Reuse Restriction"
-
-    if ! is_failed "$check_id"; then
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "Already passed or N/A"
-        return
-    fi
-
-    local pam_system_auth="/etc/pam.d/system-auth"
-    if [ -f "$pam_system_auth" ]; then
-        backup_file "$pam_system_auth"
-
-        # remember 옵션 추가
-        if ! grep -q "remember=" "$pam_system_auth"; then
-            sed -i '/password.*sufficient.*pam_unix.so/ s/$/ remember=5/' "$pam_system_auth"
-            log_fix_result "$check_id" "$check_name" "SUCCESS" "Password reuse restriction set (remember=5)"
-        else
-            log_fix_result "$check_id" "$check_name" "SKIPPED" "Password reuse restriction already configured"
-        fi
-    else
-        log_fix_result "$check_id" "$check_name" "FAILED" "/etc/pam.d/system-auth not found"
-    fi
-}
-
-# U-62: 취약한 프로토콜 사용 금지
-fix_u62() {
-    local check_id="U-62"
-    local check_name="Weak Protocol Disable"
-
-    if ! is_failed "$check_id"; then
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "Already passed or N/A"
-        return
-    fi
-
-    # 취약한 프로토콜 서비스 비활성화
-    for service in telnet ftp; do
-        systemctl stop $service 2>/dev/null
-        systemctl disable $service 2>/dev/null
-    done
-
-    log_fix_result "$check_id" "$check_name" "SUCCESS" "Weak protocols (telnet, ftp) disabled"
-}
-
-# U-63: 로그온 시 경고 메시지 제공
-fix_u63() {
-    local check_id="U-63"
-    local check_name="Login Warning Banner"
-
-    if ! is_failed "$check_id"; then
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "Already passed or N/A"
-        return
-    fi
-
-    # /etc/motd 및 /etc/issue 설정
-    cat > /etc/motd << 'EOF'
-***************************************************************************
-WARNING: Unauthorized access to this system is forbidden and will be
-prosecuted by law. By accessing this system, you agree that your actions
-may be monitored if unauthorized usage is suspected.
-***************************************************************************
-EOF
-
-    cp /etc/motd /etc/issue
-    cp /etc/motd /etc/issue.net
-
-    log_fix_result "$check_id" "$check_name" "SUCCESS" "Login warning banner configured"
-}
-
-# U-64: NTP 서비스 설정
-fix_u64() {
-    local check_id="U-64"
-    local check_name="NTP Service Configuration"
-
-    if ! is_failed "$check_id"; then
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "Already passed or N/A"
-        return
-    fi
-
-    # chronyd 활성화
-    systemctl enable chronyd
-    systemctl start chronyd
-
-    if [ $? -eq 0 ]; then
-        log_fix_result "$check_id" "$check_name" "SUCCESS" "NTP service (chronyd) enabled"
-    else
-        log_fix_result "$check_id" "$check_name" "FAILED" "Failed to enable NTP service"
-    fi
-}
-
-# U-65: SNMP Community String 복잡도 설정
-fix_u65() {
-    local check_id="U-65"
-    local check_name="SNMP Community String"
-
-    if ! is_failed "$check_id"; then
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "Already passed or N/A"
-        return
-    fi
-
-    # 수동 조치 필요 (SNMP community string 설정)
-    log_fix_result "$check_id" "$check_name" "FAILED" "Manual intervention required. Configure strong SNMP community strings"
-}
-
-# U-66: Bootloader 설정 파일 권한
-fix_u66() {
-    local check_id="U-66"
-    local check_name="Bootloader Configuration Permission"
-
-    if ! is_failed "$check_id"; then
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "Already passed or N/A"
-        return
-    fi
-
-    # GRUB 설정 파일 권한 설정
-    local grub_cfg="/boot/grub2/grub.cfg"
-    if [ -f "$grub_cfg" ]; then
-        chmod 600 "$grub_cfg"
-        chown root:root "$grub_cfg"
-        log_fix_result "$check_id" "$check_name" "SUCCESS" "Bootloader config permissions set to 600"
-    else
-        log_fix_result "$check_id" "$check_name" "FAILED" "Bootloader config not found"
-    fi
-}
-
-# U-67: UMASK 설정
-fix_u67() {
-    local check_id="U-67"
-    local check_name="UMASK Configuration"
-
-    if ! is_failed "$check_id"; then
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "Already passed or N/A"
-        return
-    fi
-
-    # /etc/profile에 umask 설정
-    local profile="/etc/profile"
-    if [ -f "$profile" ]; then
-        backup_file "$profile"
-        sed -i 's/^[[:space:]]*umask.*/umask 022/' "$profile"
-
-        if ! grep -q "^umask" "$profile"; then
-            echo "umask 022" >> "$profile"
-        fi
-
-        log_fix_result "$check_id" "$check_name" "SUCCESS" "UMASK set to 022"
-    else
-        log_fix_result "$check_id" "$check_name" "FAILED" "/etc/profile not found"
-    fi
-}
-
-# U-68: 홈 디렉토리 권한 설정
-fix_u68() {
-    local check_id="U-68"
-    local check_name="Home Directory Permission"
-
-    if ! is_failed "$check_id"; then
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "Already passed or N/A"
-        return
-    fi
-
-    # 홈 디렉토리 권한 설정 (700 또는 750)
-    for home_dir in /home/*; do
-        if [ -d "$home_dir" ]; then
-            chmod 700 "$home_dir"
-        fi
-    done
-
-    log_fix_result "$check_id" "$check_name" "SUCCESS" "Home directory permissions set to 700"
-}
-
-# U-69: 홈 디렉토리 소유자 설정
-fix_u69() {
-    local check_id="U-69"
-    local check_name="Home Directory Ownership"
-
-    if ! is_failed "$check_id"; then
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "Already passed or N/A"
-        return
-    fi
-
-    # 수동 조치 필요 (소유자 변경은 신중해야 함)
-    log_fix_result "$check_id" "$check_name" "FAILED" "Manual intervention required. Verify home directory ownership"
-}
-
-# U-70: 숨겨진 파일 및 디렉토리 검색 및 제거
-fix_u70() {
-    local check_id="U-70"
-    local check_name="Hidden Files Check"
-
-    if ! is_failed "$check_id"; then
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "Already passed or N/A"
-        return
-    fi
-
-    # 수동 조치 필요 (숨겨진 파일 검토)
-    log_fix_result "$check_id" "$check_name" "FAILED" "Manual intervention required. Review hidden files and directories"
-}
-
-# U-71: 시스템 core dump 비활성화
-fix_u71() {
-    local check_id="U-71"
-    local check_name="Core Dump Disable"
-
-    if ! is_failed "$check_id"; then
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "Already passed or N/A"
-        return
-    fi
-
-    # core dump 비활성화
-    local limits_conf="/etc/security/limits.conf"
-    if [ -f "$limits_conf" ]; then
-        backup_file "$limits_conf"
-
-        if ! grep -q "^\*.*hard.*core.*0" "$limits_conf"; then
-            echo "* hard core 0" >> "$limits_conf"
-        fi
-
-        # sysctl 설정
-        echo "kernel.core_pattern = |/bin/false" > /etc/sysctl.d/50-coredump.conf
-        sysctl -p /etc/sysctl.d/50-coredump.conf 2>/dev/null
-
-        log_fix_result "$check_id" "$check_name" "SUCCESS" "Core dump disabled"
-    else
-        log_fix_result "$check_id" "$check_name" "FAILED" "/etc/security/limits.conf not found"
-    fi
-}
-
-# U-72: 취약점 관리 계획 수립
-fix_u72() {
-    local check_id="U-72"
-    local check_name="Vulnerability Management Plan"
-
-    if ! is_failed "$check_id"; then
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "Already passed or N/A"
-        return
-    fi
-
-    # 수동 조치 필요 (관리 계획 수립)
-    log_fix_result "$check_id" "$check_name" "FAILED" "Manual intervention required. Establish vulnerability management plan"
-}
-
-#===============================================================================
-# Latest 2026 KISA UNIX/Linux remediation mapping layer (U-01 ~ U-67)
+# 조치 공통 함수
 #===============================================================================
 
 latest_status_for() {
-    local id="$1"
-    [ -n "$CHECK_RESULT_FILE" ] && [ -f "$CHECK_RESULT_FILE" ] || return 1
-    grep -A 2 "^\[${id}\]" "$CHECK_RESULT_FILE" | grep -m1 '^Status:' | sed 's/^Status: //'
-}
-
-latest_detail_for() {
-    local id="$1"
-    [ -n "$CHECK_RESULT_FILE" ] && [ -f "$CHECK_RESULT_FILE" ] || return 1
-    grep -A 2 "^\[${id}\]" "$CHECK_RESULT_FILE" | grep -m1 '^Detail:' | sed 's/^Detail: //'
-}
-
-latest_legacy_result_mode() {
-    [ -n "$CHECK_RESULT_FILE" ] && [ -f "$CHECK_RESULT_FILE" ] || return 1
-    grep -Eq '^\[U-(68|69|70|71|72|73|74)\]' "$CHECK_RESULT_FILE"
+    grep -A 2 "^\[${1}\]" "$CHECK_RESULT_FILE" | grep -m1 '^Status:' | sed 's/^Status: //'
 }
 
 latest_is_failed() {
-    local id="$1"
-    local fallback_id="$2"
-    local status
-    status=$(latest_status_for "$id")
-    if [ -z "$status" ] && [ -n "$fallback_id" ] && latest_legacy_result_mode; then
-        status=$(latest_status_for "$fallback_id")
-    fi
-    [ "$status" = "FAIL" ]
+    [ "$(latest_status_for "$1")" = "FAIL" ]
 }
 
-latest_run_legacy_fix() {
-    local new_id="$1"
-    local new_name="$2"
-    local legacy_id="$3"
-    local legacy_func="$4"
-    local tmp_check tmp_fix status detail out_status out_detail
+# 현재 디렉토리에서 이 서버(호스트명+IP)의 가장 최근 점검 결과 파일 출력
+find_check_result() {
+    # shellcheck disable=SC2012
+    ls -t "result_${HOSTNAME}_${IP_ADDR}_"*.txt 2>/dev/null | head -1
+}
 
-    tmp_check=$(mktemp)
-    tmp_fix=$(mktemp)
-    status=$(latest_status_for "$new_id")
-    detail=$(latest_detail_for "$new_id")
-    if [ -z "$status" ] && latest_legacy_result_mode; then
-        status=$(latest_status_for "$legacy_id")
-        detail=$(latest_detail_for "$legacy_id")
+# 실제 조치가 필요할 때만 0을 반환. FAIL이 아니면 SKIPPED, dry-run이면 PLANNED를 기록한다.
+need_fix() {
+    local id="$1" name="$2" plan="$3"
+    if ! latest_is_failed "$id"; then
+        log_fix_result "$id" "$name" "SKIPPED" "Already passed or N/A"
+        return 1
     fi
-    [ -z "$status" ] && status="PASS"
-    [ -z "$detail" ] && detail="Mapped from ${new_id} to legacy ${legacy_id}"
-
     if [ "$DRY_RUN" = true ]; then
-        rm -f "$tmp_check" "$tmp_fix"
-        if [ "$status" = "FAIL" ]; then
-            log_fix_result "$new_id" "$new_name" "PLANNED" "Dry-run: would run mapped remediation ${legacy_func}. Current finding: ${detail}"
-        else
-            log_fix_result "$new_id" "$new_name" "SKIPPED" "Already passed or N/A"
-        fi
-        return
+        log_fix_result "$id" "$name" "PLANNED" "Dry-run: would ${plan}"
+        return 1
     fi
-
-    {
-        echo "[${legacy_id}] ${new_name}"
-        echo "Status: ${status}"
-        echo "Detail: ${detail}"
-        echo "--------------------------------------------------------------------------------"
-    } > "$tmp_check"
-
-    ( CHECK_RESULT_FILE="$tmp_check"; FIX_RESULT_FILE="$tmp_fix"; "$legacy_func" ) >/dev/null 2>&1
-
-    out_status=$(grep -m1 '^Status:' "$tmp_fix" | sed 's/^Status: //')
-    out_detail=$(grep -m1 '^Detail:' "$tmp_fix" | sed 's/^Detail: //')
-    rm -f "$tmp_check" "$tmp_fix"
-
-    [ -z "$out_status" ] && out_status="SKIPPED"
-    [ -z "$out_detail" ] && out_detail="Legacy remediation ${legacy_func} produced no parseable result"
-    log_fix_result "$new_id" "$new_name" "$out_status" "$out_detail"
 }
 
 latest_manual_fix() {
     local id="$1"
     local name="$2"
-    local fallback_id="$3"
-    local message="$4"
-    if ! latest_is_failed "$id" "$fallback_id"; then
+    local message="$3"
+    if ! latest_is_failed "$id"; then
         log_fix_result "$id" "$name" "SKIPPED" "Already passed or N/A"
         return
     fi
@@ -1869,301 +427,898 @@ latest_manual_fix() {
     log_fix_result "$id" "$name" "FAILED" "Manual intervention required. ${message}"
 }
 
-
-latest_fix_u02() {
-    local check_id="U-02"
-    local check_name="비밀번호 관리정책 설정"
-
-    if ! latest_is_failed "$check_id" "U-02"; then
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "Already passed or N/A"
-        return
-    fi
-    if [ "$DRY_RUN" = true ]; then
-        log_fix_result "$check_id" "$check_name" "PLANNED" "Dry-run: would set pwquality minlen=9 and require digit/upper/lower/special classes, plus PASS_MAX_DAYS=90 and PASS_MIN_DAYS=1. Backups: /etc/security/pwquality.conf, /etc/login.defs."
-        return
-    fi
-
-    local pwquality_conf="/etc/security/pwquality.conf"
-    local login_defs="/etc/login.defs"
-    [ -d /etc/security ] || { log_fix_result "$check_id" "$check_name" "FAILED" "/etc/security directory not found"; return; }
-    [ -f "$login_defs" ] || { log_fix_result "$check_id" "$check_name" "FAILED" "$login_defs not found"; return; }
-
-    [ -f "$pwquality_conf" ] && backup_file "$pwquality_conf"
-    backup_file "$login_defs"
-    [ -f "$pwquality_conf" ] || touch "$pwquality_conf"
-
-    for key in minlen dcredit ucredit lcredit ocredit; do
-        sed -i "/^[[:space:]]*${key}[[:space:]]*=/d" "$pwquality_conf"
-    done
-    cat >> "$pwquality_conf" << 'EOF'
-
-# Managed by linux_vuln_fix.sh for U-02
-minlen = 9
-dcredit = -1
-ucredit = -1
-lcredit = -1
-ocredit = -1
-EOF
-
-    if grep -Eq '^[[:space:]]*PASS_MAX_DAYS[[:space:]]+' "$login_defs"; then
-        sed -i -E 's/^[[:space:]]*PASS_MAX_DAYS[[:space:]]+.*/PASS_MAX_DAYS 90/' "$login_defs"
-    else
-        echo "PASS_MAX_DAYS 90" >> "$login_defs"
-    fi
-    if grep -Eq '^[[:space:]]*PASS_MIN_DAYS[[:space:]]+' "$login_defs"; then
-        sed -i -E 's/^[[:space:]]*PASS_MIN_DAYS[[:space:]]+.*/PASS_MIN_DAYS 1/' "$login_defs"
-    else
-        echo "PASS_MIN_DAYS 1" >> "$login_defs"
-    fi
-
-    log_fix_result "$check_id" "$check_name" "SUCCESS" "Configured pwquality policy and login.defs password age policy to match U-02 check criteria"
+# 소유자/권한 변경. 변경 전 값은 백업 디렉토리의 permissions.txt에 남긴다.
+set_perm() {
+    local file="$1" owner="$2" mode="$3"
+    stat -c '%a %U:%G %n' "$file" >> "$BACKUP_DIR/permissions.txt" || return 1
+    chown "$owner" "$file" && chmod "$mode" "$file"
 }
 
-latest_fix_u03() {
-    local check_id="U-03"
-    local check_name="계정 잠금 임계값 설정"
-
-    if ! latest_is_failed "$check_id" "U-03"; then
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "Already passed or N/A"
-        return
+# regex에 맞는 활성 설정 줄을 지우고 line을 파일 끝에 추가
+set_line() {
+    local file="$1" regex="$2" line="$3"
+    backup_file "$file"
+    sed -i -E "/${regex}/d" "$file" || return 1
+    if [ -s "$file" ] && [ -n "$(tail -c 1 "$file")" ]; then
+        echo "" >> "$file"
     fi
-    if [ "$DRY_RUN" = true ]; then
-        log_fix_result "$check_id" "$check_name" "PLANNED" "Dry-run: would configure /etc/security/faillock.conf with deny=5, unlock_time=600, remove even_deny_root, and enable authselect with-faillock when available. Backup: /etc/security/faillock.conf."
-        return
-    fi
+    printf '%s\n' "$line" >> "$file"
+}
 
-    local faillock_conf="/etc/security/faillock.conf"
-    [ -d /etc/security ] || { log_fix_result "$check_id" "$check_name" "FAILED" "/etc/security directory not found"; return; }
-    [ -f "$faillock_conf" ] && backup_file "$faillock_conf"
-    [ -f "$faillock_conf" ] || touch "$faillock_conf"
+# key = value 형식 파일들에서 마지막 활성 값 출력
+conf_value() {
+    local key="$1" file files=()
+    shift
+    # awk는 없는 파일(짝이 없는 *.conf 등)을 만나면 중단하므로 먼저 제외한다
+    for file in "$@"; do [ -f "$file" ] && files+=("$file"); done
+    [ ${#files[@]} -gt 0 ] || return 0
+    awk -F= -v key="$key" '
+        /^[[:space:]]*#/ { next }
+        { name=$1; gsub(/[[:space:]]/, "", name) }
+        name == key { value=$2; sub(/#.*/, "", value); gsub(/[[:space:]]/, "", value); result=value }
+        END { print result }
+    ' "${files[@]}" 2>/dev/null
+}
 
-    sed -i '/^[[:space:]]*deny[[:space:]]*=/d' "$faillock_conf"
-    sed -i '/^[[:space:]]*unlock_time[[:space:]]*=/d' "$faillock_conf"
-    sed -i '/^[[:space:]]*even_deny_root/d' "$faillock_conf"
-    cat >> "$faillock_conf" << 'EOF'
+is_nologin_shell() {
+    case "$1" in
+        */nologin|*/false) return 0 ;;
+        *) return 1 ;;
+    esac
+}
 
-# Managed by linux_vuln_fix.sh for U-03
-deny = 5
-unlock_time = 600
-EOF
+# authselect 프로파일이 선택된 경우에만 기능 추가 (프로파일을 새로 선택하면 기존 구성이 사라지므로 하지 않음)
+enable_authselect_feature() {
+    command -v authselect >/dev/null 2>&1 && authselect current >/dev/null 2>&1 || return 1
+    backup_file /etc/pam.d/system-auth
+    backup_file /etc/pam.d/password-auth
+    authselect enable-feature "$1" >/dev/null 2>&1
+}
 
-    if command -v authselect >/dev/null 2>&1 && authselect current >/dev/null 2>&1; then
-        if ! authselect current 2>/dev/null | grep -q 'with-faillock'; then
-            authselect enable-feature with-faillock >/dev/null 2>&1 && authselect apply-changes >/dev/null 2>&1
+# sshd -T 출력($1)의 목록 옵션($2)에 이름($3...)이 포함되면 0. USER@HOST 형식은 사용자만 비교한다.
+sshd_list_has() {
+    local conf="$1" key="$2" pattern name
+    shift 2
+    while IFS= read -r pattern; do
+        for name in "$@"; do
+            # shellcheck disable=SC2053
+            [[ "$name" == ${pattern%%@*} ]] && return 0
+        done
+    done < <(awk -v k="$key" '$1 == k { for (i = 2; i <= NF; i++) print $i }' <<< "$conf")
+    return 1
+}
+
+# sshd가 실제로 읽는 AuthorizedKeysFile에 주석이 아닌 키가 있으면 0
+has_ssh_key() {
+    local conf="$1" user="$2" home="$3" path
+    while IFS= read -r path; do
+        path="${path//%u/$user}"
+        path="${path//%h/$home}"
+        [[ "$path" == /* ]] || path="$home/$path"
+        grep -Eqsv '^[[:space:]]*(#|$)' "$path" && return 0
+    done < <(awk '$1 == "authorizedkeysfile" { for (i = 2; i <= NF; i++) print $i }' <<< "$conf")
+    return 1
+}
+
+# SSH로 접속해 root 권한을 얻을 수 있는 wheel 계정이 있는지 확인 (U-01, U-06 적용 후 관리자 접속 차단 방지)
+has_admin_account() {
+    local gid user entry uid home shell hash conf groups usable lists list method ok
+    gid=$(getent group wheel | cut -d: -f3)
+    [ -n "$gid" ] || return 1
+    while IFS= read -r user; do
+        entry=$(getent passwd "$user") || continue
+        IFS=: read -r _ _ uid _ _ home shell <<< "$entry"
+        [ "$uid" -ne 0 ] || continue
+        [ -n "$shell" ] && ! is_nologin_shell "$shell" || continue
+
+        conf=$(sshd -T -C "user=$user,host=localhost,addr=127.0.0.1" 2>/dev/null) || continue
+        read -r -a groups <<< "$(id -Gn "$user")"
+        sshd_list_has "$conf" denyusers "$user" && continue
+        sshd_list_has "$conf" denygroups "${groups[@]}" && continue
+        if grep -q '^allowusers ' <<< "$conf"; then sshd_list_has "$conf" allowusers "$user" || continue; fi
+        if grep -q '^allowgroups ' <<< "$conf"; then sshd_list_has "$conf" allowgroups "${groups[@]}" || continue; fi
+
+        # 이 계정이 실제로 통과할 수 있는 인증 방식
+        usable=" "
+        grep -q '^pubkeyauthentication yes' <<< "$conf" && has_ssh_key "$conf" "$user" "$home" && usable+="publickey "
+        # /etc/shadow에 없으면 SSSD 등 외부 계정
+        hash=$(awk -F: -v u="$user" '$1 == u {print $2; found=1} END {if (!found) print "external"}' /etc/shadow)
+        case "$hash" in
+            ""|'!'*|'*'*) ;;
+            *)
+                grep -q '^passwordauthentication yes' <<< "$conf" && usable+="password "
+                grep -Eq '^(kbdinteractiveauthentication|challengeresponseauthentication) yes' <<< "$conf" && usable+="keyboard-interactive "
+                ;;
+        esac
+        [ "$usable" != " " ] || continue
+
+        # AuthenticationMethods가 있으면 목록 중 하나의 모든 방식을 통과할 수 있어야 한다
+        lists=$(awk '$1 == "authenticationmethods" {$1=""; print}' <<< "$conf")
+        case "${lists// /}" in ""|any) return 0 ;; esac
+        for list in $lists; do
+            ok=true
+            for method in ${list//,/ }; do
+                [[ "$usable" == *" ${method%%:*} "* ]] || ok=false
+            done
+            [ "$ok" = true ] && return 0
+        done
+    done < <(getent group wheel | cut -d: -f4 | tr ',' '\n' | sed '/^$/d'
+             awk -F: -v g="$gid" '$4 == g {print $1}' /etc/passwd)
+    return 1
+}
+
+# system-auth와 password-auth(sshd가 사용) 모두 pam_faillock이 연결되고, 인라인 deny가 있으면 1-5인지 확인
+pam_faillock_ok() {
+    local file lines value
+    for file in /etc/pam.d/system-auth /etc/pam.d/password-auth; do
+        lines=$(grep -Es '^[[:space:]]*auth.*pam_faillock\.so' "$file") || return 1
+        while IFS= read -r value; do
+            [[ "$value" =~ ^[1-5]$ ]] || return 1
+        done < <(grep -oP '\bdeny=\K[0-9]+' <<< "$lines")
+    done
+}
+
+# 그룹 제한용 pam_wheel(required/requisite, trust·deny 제외)이 활성화돼 있으면 0
+pam_wheel_ok() {
+    grep -Es '^[[:space:]]*auth[[:space:]]+(required|requisite)[[:space:]]+pam_wheel\.so' /etc/pam.d/su | grep -Eqv '[[:space:]](trust|deny)([[:space:]]|$)'
+}
+
+# /etc/exports와 /etc/exports.d의 활성 공유 설정 출력
+nfs_exports() {
+    grep -hEv '^[[:space:]]*(#|$)' /etc/exports /etc/exports.d/*.exports 2>/dev/null
+}
+
+nis_in_use() {
+    ypwhich >/dev/null 2>&1 || service_on ypserv
+}
+
+# sshd 옵션 설정. 활성 줄이 있으면 모두 교체하고, 없으면 먼저 읽히는 위치에 추가한다.
+# 문법 검사에 실패하면 변경 전으로 되돌린다.
+set_sshd_option() {
+    local key="$1" value="$2"
+    local main="/etc/ssh/sshd_config"
+    local dropin="/etc/ssh/sshd_config.d/01-${key,,}.conf"
+    local regex="^([[:space:]]*)${key}[[:space:]=].*"
+    local tmp file found=false
+    tmp=$(mktemp -d) || return 1
+    cp -a /etc/ssh/sshd_config* "$tmp/" || { rm -rf "$tmp"; return 1; }
+
+    for file in /etc/ssh/sshd_config.d/*.conf "$main"; do
+        [ -f "$file" ] && grep -Eiq "$regex" "$file" || continue
+        backup_file "$file"
+        sed -i -E "s|${regex}|\1${key} ${value}|I" "$file"
+        found=true
+    done
+    if [ "$found" = false ]; then
+        if grep -Eiq '^[[:space:]]*Include[[:space:]].*sshd_config\.d' "$main"; then
+            backup_file "$dropin"
+            echo "${key} ${value}" >> "$dropin"
+            chmod 600 "$dropin"
+        else
+            # 파일 끝의 Match 블록에 포함되지 않도록 맨 앞에 추가
+            backup_file "$main"
+            sed -i "1i ${key} ${value}" "$main"
         fi
     fi
 
-    if grep -Rqs 'pam_faillock\.so' /etc/pam.d/system-auth /etc/pam.d/password-auth 2>/dev/null || { command -v authselect >/dev/null 2>&1 && authselect current 2>/dev/null | grep -q 'with-faillock'; }; then
-        log_fix_result "$check_id" "$check_name" "SUCCESS" "Configured faillock policy and verified PAM/authselect faillock binding"
+    if ! sshd -t >/dev/null 2>&1; then
+        rm -f "$dropin"
+        cp -a "$tmp"/sshd_config* /etc/ssh/
+        rm -rf "$tmp"
+        return 1
+    fi
+    rm -rf "$tmp"
+    systemctl try-reload-or-restart sshd >/dev/null 2>&1
+}
+
+# service/socket 유닛이나 xinetd 항목이 켜져 있으면 0
+service_on() {
+    systemctl is-active --quiet "$1.service" "$1.socket" 2>/dev/null && return 0
+    systemctl is-enabled "$1.service" "$1.socket" 2>/dev/null | grep -q '^enabled' && return 0
+    [ -f "/etc/xinetd.d/$1" ] && ! grep -Eq '^[[:space:]]*disable[[:space:]]*=[[:space:]]*yes' "/etc/xinetd.d/$1"
+}
+
+# 서비스 중지/비활성화 후 실제 상태를 확인해 결과 기록
+fix_services() {
+    local id="$1" name="$2"
+    shift 2
+    need_fix "$id" "$name" "stop and disable (service/socket/xinetd): $*" || return
+
+    local svc unit remaining=""
+    for svc in "$@"; do
+        for unit in "$svc.socket" "$svc.service"; do
+            systemctl stop "$unit" >/dev/null 2>&1
+            systemctl disable "$unit" >/dev/null 2>&1
+        done
+        if [ -f "/etc/xinetd.d/$svc" ]; then
+            backup_file "/etc/xinetd.d/$svc"
+            sed -i -E 's/^([[:space:]]*disable[[:space:]]*=[[:space:]]*)no/\1yes/' "/etc/xinetd.d/$svc"
+            systemctl try-restart xinetd >/dev/null 2>&1
+        fi
+        service_on "$svc" && remaining="${remaining}${svc} "
+    done
+
+    if [ -z "$remaining" ]; then
+        log_fix_result "$id" "$name" "SUCCESS" "Stopped and disabled: $*"
     else
-        log_fix_result "$check_id" "$check_name" "MANUAL" "faillock.conf configured, but pam_faillock/authselect with-faillock binding requires manual verification"
+        log_fix_result "$id" "$name" "FAILED" "Still active or enabled: ${remaining}"
+    fi
+}
+
+# 단일 파일 소유자/권한 조치
+fix_file_perm() {
+    local id="$1" name="$2" mode="$3"
+    shift 3
+    need_fix "$id" "$name" "set owner root:root and mode ${mode} on: $*" || return
+
+    local file changed="" failed=""
+    for file in "$@"; do
+        [ -f "$file" ] || continue
+        if set_perm "$file" root:root "$mode"; then changed="${changed}${file} "; else failed="${failed}${file} "; fi
+    done
+    if [ -n "$failed" ] || [ -z "$changed" ]; then
+        log_fix_result "$id" "$name" "FAILED" "Could not change owner/mode: ${failed:-no target file}"
+    else
+        log_fix_result "$id" "$name" "SUCCESS" "Set root:root ${mode} on: ${changed}"
+    fi
+}
+
+#===============================================================================
+# 조치 함수들 (2026 KISA UNIX/Linux U-01 ~ U-67)
+#===============================================================================
+
+latest_fix_u01() {
+    local id="U-01" name="root 계정 원격 접속 제한"
+    need_fix "$id" "$name" "set PermitRootLogin no, validate with sshd -t and reload sshd. Skipped as MANUAL when no wheel account can log in over SSH." || return
+
+    if ! has_admin_account; then
+        log_fix_result "$id" "$name" "MANUAL" "No wheel account can log in over SSH with the current sshd settings; blocking root SSH could lock out administrators. Create one (usermod -aG wheel USER) and run again."
+        return
+    fi
+    if set_sshd_option PermitRootLogin no && [ "$(sshd -T 2>/dev/null | awk '$1 == "permitrootlogin" {print $2}')" = "no" ]; then
+        log_fix_result "$id" "$name" "SUCCESS" "PermitRootLogin set to no and sshd reloaded"
+    else
+        log_fix_result "$id" "$name" "FAILED" "Could not apply PermitRootLogin no; check sshd -t and sshd status"
+    fi
+}
+
+latest_fix_u02() {
+    local id="U-02" name="비밀번호 관리정책 설정"
+    need_fix "$id" "$name" "set pwquality minlen=8 with digit/upper/lower/special classes and enforce_for_root, PASS_MAX_DAYS=90, PASS_MIN_DAYS=1, and password history remember=4. Stricter existing values are kept." || return
+
+    local pwquality_conf="/etc/security/pwquality.conf"
+    local pwhistory_conf="/etc/security/pwhistory.conf"
+    local login_defs="/etc/login.defs"
+    local files=(/etc/security/pwquality.conf.d/*.conf "$pwquality_conf")
+    local key value
+
+    [ -d /etc/security ] || { log_fix_result "$id" "$name" "FAILED" "/etc/security directory not found"; return; }
+    [ -f "$login_defs" ] || { log_fix_result "$id" "$name" "FAILED" "$login_defs not found"; return; }
+    [ -f "$pwquality_conf" ] || touch "$pwquality_conf"
+
+    value=$(conf_value minlen "${files[@]}")
+    [[ "$value" =~ ^[0-9]+$ ]] && [ "$value" -ge 8 ] || set_line "$pwquality_conf" '^[[:space:]]*minlen[[:space:]]*=' 'minlen = 8'
+    for key in dcredit ucredit lcredit ocredit; do
+        value=$(conf_value "$key" "${files[@]}")
+        [[ "$value" =~ ^-[1-9][0-9]*$ ]] || set_line "$pwquality_conf" "^[[:space:]]*${key}[[:space:]]*=" "${key} = -1"
+    done
+    grep -Eqs '^[[:space:]]*enforce_for_root' "${files[@]}" || set_line "$pwquality_conf" '^[[:space:]]*enforce_for_root' 'enforce_for_root'
+
+    value=$(awk '$1 == "PASS_MAX_DAYS" {print $2}' "$login_defs" | tail -1)
+    [[ "$value" =~ ^[0-9]+$ ]] && [ "$value" -le 90 ] || set_line "$login_defs" '^[[:space:]]*PASS_MAX_DAYS[[:space:]]' 'PASS_MAX_DAYS 90'
+    value=$(awk '$1 == "PASS_MIN_DAYS" {print $2}' "$login_defs" | tail -1)
+    [[ "$value" =~ ^[0-9]+$ ]] && [ "$value" -ge 1 ] || set_line "$login_defs" '^[[:space:]]*PASS_MIN_DAYS[[:space:]]' 'PASS_MIN_DAYS 1'
+
+    # 최근 비밀번호 기억: pwhistory.conf 값은 PAM에 pam_pwhistory가 연결돼 있어야 적용된다.
+    if [ -f "$pwhistory_conf" ]; then
+        value=$(conf_value remember "$pwhistory_conf")
+        [[ "$value" =~ ^[0-9]+$ ]] && [ "$value" -ge 4 ] || set_line "$pwhistory_conf" '^[[:space:]]*remember[[:space:]]*=' 'remember = 4'
+        grep -Eq '^[[:space:]]*enforce_for_root' "$pwhistory_conf" || set_line "$pwhistory_conf" '^[[:space:]]*enforce_for_root' 'enforce_for_root'
+    fi
+    grep -Eqs '^[[:space:]]*password.*pam_pwhistory\.so' /etc/pam.d/system-auth || enable_authselect_feature with-pwhistory
+
+    # PAM 줄에 직접 쓴 remember 값은 pwhistory.conf보다 우선한다
+    value=$(grep -Es '^[[:space:]]*password.*pam_pwhistory\.so' /etc/pam.d/system-auth)
+    if [ -n "$value" ] && ! grep -Eq 'remember=[0-3]([^0-9]|$)' <<< "$value"; then
+        log_fix_result "$id" "$name" "SUCCESS" "Configured password policy. Aging applies to new accounts only; use chage for existing accounts."
+    else
+        log_fix_result "$id" "$name" "MANUAL" "Configured pwquality/login.defs, but pam_pwhistory is missing or has an inline remember below 4 in /etc/pam.d/system-auth. Correct that line, or select an authselect profile and run: authselect enable-feature with-pwhistory"
+    fi
+}
+
+latest_fix_u03() {
+    local id="U-03" name="계정 잠금 임계값 설정"
+    need_fix "$id" "$name" "configure /etc/security/faillock.conf with deny=5, unlock_time=600, remove even_deny_root, and enable authselect with-faillock when available. Stricter existing values are kept." || return
+
+    local conf="/etc/security/faillock.conf" value
+    [ -d /etc/security ] || { log_fix_result "$id" "$name" "FAILED" "/etc/security directory not found"; return; }
+    [ -f "$conf" ] || touch "$conf"
+
+    value=$(conf_value deny "$conf")
+    [[ "$value" =~ ^[1-5]$ ]] || set_line "$conf" '^[[:space:]]*deny[[:space:]]*=' 'deny = 5'
+    value=$(conf_value unlock_time "$conf")
+    [[ "$value" =~ ^[1-9][0-9]*$ ]] || set_line "$conf" '^[[:space:]]*unlock_time[[:space:]]*=' 'unlock_time = 600'
+    if grep -Eq '^[[:space:]]*even_deny_root' "$conf"; then
+        backup_file "$conf"
+        sed -i '/^[[:space:]]*even_deny_root/d' "$conf"
+    fi
+
+    pam_faillock_ok || enable_authselect_feature with-faillock
+
+    if pam_faillock_ok; then
+        log_fix_result "$id" "$name" "SUCCESS" "Configured faillock policy and verified PAM faillock binding"
+    else
+        log_fix_result "$id" "$name" "MANUAL" "faillock.conf configured, but pam_faillock is missing or has a weak inline deny in system-auth/password-auth. Select an authselect profile and run: authselect enable-feature with-faillock"
+    fi
+}
+
+latest_fix_u04() {
+    local id="U-04" name="비밀번호 파일 보호"
+    need_fix "$id" "$name" "run pwconv to move passwords into /etc/shadow" || return
+
+    backup_file /etc/passwd
+    backup_file /etc/shadow
+    if pwconv && [ -z "$(awk -F: '$2 != "x"' /etc/passwd)" ]; then
+        log_fix_result "$id" "$name" "SUCCESS" "Passwords moved to /etc/shadow with pwconv"
+    else
+        log_fix_result "$id" "$name" "FAILED" "pwconv failed or unshadowed accounts remain in /etc/passwd"
+    fi
+}
+
+latest_fix_u05() { latest_manual_fix "U-05" "root 이외의 UID가 '0' 금지" "Change the UID of non-root UID 0 accounts or remove them."; }
+
+latest_fix_u06() {
+    local id="U-06" name="사용자 계정 su 기능 제한"
+    need_fix "$id" "$name" "require pam_wheel.so use_uid in /etc/pam.d/su. Skipped as MANUAL when no wheel account can log in over SSH." || return
+
+    local pam_su="/etc/pam.d/su"
+    [ -f "$pam_su" ] || { log_fix_result "$id" "$name" "FAILED" "$pam_su not found"; return; }
+    if ! has_admin_account; then
+        log_fix_result "$id" "$name" "MANUAL" "No wheel account can log in over SSH with the current sshd settings; restricting su could lock out administrators. Create one (usermod -aG wheel USER) and run again."
+        return
+    fi
+
+    backup_file "$pam_su"
+    if grep -Eq '^#auth[[:space:]]+required[[:space:]]+pam_wheel\.so[[:space:]]+use_uid' "$pam_su"; then
+        sed -i -E 's/^#(auth[[:space:]]+required[[:space:]]+pam_wheel\.so[[:space:]]+use_uid)/\1/' "$pam_su"
+    else
+        # root의 su가 막히지 않도록 pam_rootok 다음에 추가
+        sed -i '/^auth.*pam_rootok\.so/a auth		required	pam_wheel.so use_uid' "$pam_su"
+    fi
+
+    if pam_wheel_ok; then
+        log_fix_result "$id" "$name" "SUCCESS" "su restricted to the wheel group"
+    else
+        log_fix_result "$id" "$name" "MANUAL" "pam_rootok line not found in $pam_su; add pam_wheel.so manually"
+    fi
+}
+
+latest_fix_u07() { latest_manual_fix "U-07" "불필요한 계정 제거" "Review and remove unnecessary accounts (userdel)."; }
+latest_fix_u08() { latest_manual_fix "U-08" "관리자 그룹에 최소한의 계정 포함" "Remove unnecessary members from the root group (gpasswd -d USER root)."; }
+latest_fix_u09() { latest_manual_fix "U-09" "계정이 존재하지 않는 GID 금지" "Fix accounts with a missing GID. Before removing a group, check files it owns (find / -xdev -group GROUP)."; }
+latest_fix_u10() { latest_manual_fix "U-10" "동일한 UID 금지" "Assign a unique UID to each account (usermod -u)."; }
+
+latest_fix_u11() {
+    local id="U-11" name="사용자 Shell 점검"
+    need_fix "$id" "$name" "set /sbin/nologin for service accounts: ${NOLOGIN_ACCOUNTS[*]}" || return
+
+    local user shell failed="" invalid=""
+    for user in "${NOLOGIN_ACCOUNTS[@]}"; do
+        shell=$(awk -F: -v u="$user" '$1 == u {print $7}' /etc/passwd)
+        [ -n "$shell" ] && ! is_nologin_shell "$shell" || continue
+        backup_file /etc/passwd
+        usermod -s /sbin/nologin "$user" >/dev/null 2>&1 || failed="${failed}${user} "
+    done
+    while IFS=: read -r user _ _ _ _ _ shell; do
+        case "$user" in sync|shutdown|halt) continue ;; esac
+        is_nologin_shell "$shell" || grep -Fxq "$shell" /etc/shells || invalid="${invalid}${user}(${shell}) "
+    done < /etc/passwd
+
+    if [ -n "$failed" ]; then
+        log_fix_result "$id" "$name" "FAILED" "Could not change shell: ${failed}"
+    elif [ -n "$invalid" ]; then
+        log_fix_result "$id" "$name" "MANUAL" "Accounts with a shell not listed in /etc/shells need review: ${invalid}"
+    else
+        log_fix_result "$id" "$name" "SUCCESS" "Service accounts use /sbin/nologin"
     fi
 }
 
 latest_fix_u12() {
-    local check_id="U-12"
-    local check_name="세션 종료 시간 설정"
+    local id="U-12" name="세션 종료 시간 설정"
     local tmout_file="/etc/profile.d/security_tmout.sh"
+    need_fix "$id" "$name" "create/update $tmout_file with TMOUT=600 or the shorter existing value (readonly, export) and disable other TMOUT settings in /etc/profile, /etc/bashrc, /etc/profile.d" || return
 
-    if ! latest_is_failed "$check_id" "U-54"; then
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "Already passed or N/A"
-        return
-    fi
-    if [ "$DRY_RUN" = true ]; then
-        log_fix_result "$check_id" "$check_name" "PLANNED" "Dry-run: would create/update $tmout_file with TMOUT=900, readonly TMOUT, and export TMOUT. Backup if file exists."
-        return
-    fi
+    [ -d /etc/profile.d ] || { log_fix_result "$id" "$name" "FAILED" "/etc/profile.d not found"; return; }
 
-    [ -d /etc/profile.d ] || { log_fix_result "$check_id" "$check_name" "FAILED" "/etc/profile.d not found"; return; }
-    [ -f "$tmout_file" ] && backup_file "$tmout_file"
-    cat > "$tmout_file" << 'EOF'
+    # readonly 변수 중복 설정은 로그인 오류를 만들므로 다른 설정은 비활성화한다.
+    # if 블록 본문이 비지 않도록 주석 대신 ':' 명령으로 바꾼다.
+    local file value regex='^([[:space:]]*)((export|readonly|declare[[:space:]]+-[a-z]+|typeset[[:space:]]+-[a-z]+)[[:space:]]+)?TMOUT([=;[:space:]].*)?$'
+    # 이미 더 짧은 시간이 설정돼 있으면 그 값을 유지
+    value=$(grep -hEs "$regex" /etc/profile /etc/bashrc /etc/bash.bashrc /etc/profile.d/*.sh | grep -oE 'TMOUT=[0-9]+' | cut -d= -f2 | awk '$1 >= 1 && $1 <= 600' | sort -n | head -1)
+    value="${value:-600}"
+    for file in /etc/profile /etc/bashrc /etc/bash.bashrc /etc/profile.d/*.sh; do
+        [ -f "$file" ] && [ "$file" != "$tmout_file" ] && grep -Eq "$regex" "$file" || continue
+        backup_file "$file"
+        sed -i -E "s/${regex}/\1: # disabled by linux_vuln_fix.sh: &/" "$file"
+    done
+
+    backup_file "$tmout_file"
+    cat > "$tmout_file" << EOF
 # Managed by linux_vuln_fix.sh for U-12
-TMOUT=900
+TMOUT=$value
 readonly TMOUT
 export TMOUT
 EOF
-    chown root:root "$tmout_file" 2>/dev/null
+    chown root:root "$tmout_file"
     chmod 644 "$tmout_file"
-    log_fix_result "$check_id" "$check_name" "SUCCESS" "Configured shell session timeout in $tmout_file"
+    log_fix_result "$id" "$name" "SUCCESS" "Configured shell session timeout (${value}s) in $tmout_file"
 }
+
+latest_fix_u13() {
+    local id="U-13" name="안전한 비밀번호 암호화 알고리즘 사용"
+    need_fix "$id" "$name" "set ENCRYPT_METHOD SHA512 in /etc/login.defs" || return
+
+    if set_line /etc/login.defs '^[[:space:]]*ENCRYPT_METHOD[[:space:]]' 'ENCRYPT_METHOD SHA512'; then
+        log_fix_result "$id" "$name" "SUCCESS" "ENCRYPT_METHOD set to SHA512. Existing weak hashes remain until those passwords are changed."
+    else
+        log_fix_result "$id" "$name" "FAILED" "Could not update /etc/login.defs"
+    fi
+}
+
+latest_fix_u14() {
+    local id="U-14" name="root 홈, 패스 디렉터리 권한 및 패스 설정"
+    need_fix "$id" "$name" "remove group/other write on root home and delete '.' or empty entries from root PATH settings" || return
+
+    local root_home file
+    root_home=$(getent passwd root | cut -d: -f6)
+    set_perm "$root_home" "" go-w
+    for file in /etc/profile /root/.bash_profile /root/.bashrc /root/.profile; do
+        [ -f "$file" ] && grep -Eq "$UNSAFE_PATH_REGEX" "$file" || continue
+        backup_file "$file"
+        # PATH= 줄에서 값이 정확히 '.' 이거나 빈 항목만 제거 (./dir, .local/bin 등은 유지)
+        sed -i -E '/^[[:space:]]*(export[[:space:]]+)?PATH=/ {
+            :a
+            s/:\.?:/:/
+            ta
+            s/(PATH=["'\'']?)\.?:/\1/
+            s/:\.?(["'\'']?([[:space:];]|$))/\1/
+        }' "$file"
+    done
+
+    if grep -Eqs "$UNSAFE_PATH_REGEX" /etc/profile /root/.bash_profile /root/.bashrc /root/.profile; then
+        log_fix_result "$id" "$name" "MANUAL" "Unsafe PATH entries remain; review root shell profiles"
+    else
+        log_fix_result "$id" "$name" "SUCCESS" "root home permission and PATH entries corrected"
+    fi
+}
+
+latest_fix_u15() { latest_manual_fix "U-15" "파일 및 디렉터리 소유자 설정" "Review ownerless files; they may belong to container volumes or removed accounts. Assign the correct owner or delete them."; }
+latest_fix_u16() { fix_file_perm "U-16" "/etc/passwd 파일 소유자 및 권한 설정" 644 /etc/passwd; }
+
+latest_fix_u17() {
+    local id="U-17" name="시스템 시작 스크립트 권한 설정"
+    need_fix "$id" "$name" "set root owner and remove group/other write on files in /etc/rc.d/init.d and /etc/systemd/system" || return
+
+    local file failed=""
+    while IFS= read -r -d '' file; do
+        set_perm "$file" root go-w || failed="${failed}${file} "
+    done < <(find /etc/rc.d/init.d /etc/systemd/system -xdev -type f \( ! -user root -o -perm /022 \) -print0 2>/dev/null)
+    if [ -z "$failed" ]; then
+        log_fix_result "$id" "$name" "SUCCESS" "Startup script owner/permissions corrected"
+    else
+        log_fix_result "$id" "$name" "FAILED" "Could not change: ${failed}"
+    fi
+}
+
+latest_fix_u18() { fix_file_perm "U-18" "/etc/shadow 파일 소유자 및 권한 설정" 000 /etc/shadow; }
+latest_fix_u19() { fix_file_perm "U-19" "/etc/hosts 파일 소유자 및 권한 설정" 644 /etc/hosts; }
+latest_fix_u20() { fix_file_perm "U-20" "/etc/(x)inetd.conf 파일 소유자 및 권한 설정" 600 /etc/inetd.conf /etc/xinetd.conf; }
+latest_fix_u21() { fix_file_perm "U-21" "/etc/(r)syslog.conf 파일 소유자 및 권한 설정" 640 /etc/syslog.conf /etc/rsyslog.conf /etc/syslog-ng/syslog-ng.conf; }
+latest_fix_u22() { fix_file_perm "U-22" "/etc/services 파일 소유자 및 권한 설정" 644 /etc/services; }
+latest_fix_u23() { latest_manual_fix "U-23" "SUID, SGID, Sticky bit 설정 파일 점검" "Review SUID/SGID files and remove unnecessary bits (chmod -s). Keep unix_chkpwd; PAM authentication needs it."; }
+
+latest_fix_u24() {
+    local id="U-24" name="사용자, 시스템 환경변수 파일 소유자 및 권한 설정"
+    need_fix "$id" "$name" "fix owner and remove group/other write on shell startup files in user home directories" || return
+
+    local user uid home env_file file owner skipped=""
+    while IFS=: read -r user _ uid _ _ home _; do
+        [ "$uid" -ge 1000 ] && [ -d "$home" ] || continue
+        for env_file in .bashrc .bash_profile .profile .cshrc .login .kshrc .bash_login .zshrc; do
+            file="$home/$env_file"
+            [ -f "$file" ] || continue
+            # 사용자가 만든 심볼릭 링크를 따라가 시스템 파일을 바꾸지 않도록 제외
+            if [ -L "$file" ]; then skipped="${skipped}${file} "; continue; fi
+            owner=$(stat -c %U "$file")
+            if [ "$owner" = "root" ] || [ "$owner" = "$user" ]; then
+                [ -n "$(find "$file" -perm /022)" ] || continue
+                set_perm "$file" "" go-w || skipped="${skipped}${file} "
+            else
+                set_perm "$file" "$user" go-w || skipped="${skipped}${file} "
+            fi
+        done
+    done < /etc/passwd
+
+    if [ -z "$skipped" ]; then
+        log_fix_result "$id" "$name" "SUCCESS" "Startup file owner/permissions corrected"
+    else
+        log_fix_result "$id" "$name" "MANUAL" "Symbolic links or unchanged files need review: ${skipped}"
+    fi
+}
+
+latest_fix_u25() { latest_manual_fix "U-25" "world writable 파일 점검" "Review world writable files and remove unnecessary write permission (chmod o-w)."; }
+latest_fix_u26() { latest_manual_fix "U-26" "/dev에 존재하지 않는 device 파일 점검" "Review regular files in /dev and remove unnecessary ones."; }
+
+latest_fix_u27() {
+    local id="U-27" name="\$HOME/.rhosts, hosts.equiv 사용 금지"
+    need_fix "$id" "$name" "back up and remove /etc/hosts.equiv and .rhosts files in home directories" || return
+
+    local file home failed=""
+    while IFS= read -r file; do
+        [ -f "$file" ] || continue
+        backup_file "$file"
+        rm -f "$file" || failed="${failed}${file} "
+    done < <(echo /etc/hosts.equiv; cut -d: -f6 /etc/passwd | sort -u | while IFS= read -r home; do echo "$home/.rhosts"; done)
+    if [ -z "$failed" ]; then
+        log_fix_result "$id" "$name" "SUCCESS" "Removed .rhosts and hosts.equiv files"
+    else
+        log_fix_result "$id" "$name" "FAILED" "Could not remove: ${failed}"
+    fi
+}
+
+latest_fix_u28() { latest_manual_fix "U-28" "접속 IP 및 포트 제한" "Allow required IPs/ports first, then enable firewalld. Keep net.ipv4.ip_forward=1 on routers and container hosts."; }
+latest_fix_u29() { fix_file_perm "U-29" "hosts.lpd 파일 소유자 및 권한 설정" 600 /etc/hosts.lpd; }
+
+latest_fix_u30() {
+    local id="U-30" name="UMASK 설정 관리"
+    need_fix "$id" "$name" "raise umask values weaker than 022 in shell profiles and /etc/login.defs to 022" || return
+
+    local file value
+    for file in /etc/profile /etc/bashrc /etc/bash.bashrc /etc/profile.d/*.sh; do
+        [ -f "$file" ] || continue
+        while IFS= read -r value; do
+            [ $((8#$value & 8#022)) -eq $((8#022)) ] && continue
+            backup_file "$file"
+            sed -i -E "s/^([[:space:]]*umask[[:space:]]+)${value}([[:space:];]|$)/\1022\2/" "$file"
+        done < <(sed -nE 's/^[[:space:]]*umask[[:space:]]+([0-7]+)([[:space:];].*)?$/\1/p' "$file" | sort -u)
+    done
+    if ! grep -Eqs '^[[:space:]]*umask[[:space:]]+[0-7]+' /etc/profile; then
+        set_line /etc/profile '^[[:space:]]*umask[[:space:]]+[0-7]+' 'umask 022'
+    fi
+    value=$(awk '$1 == "UMASK" {print $2}' /etc/login.defs | tail -1)
+    [[ "$value" =~ ^[0-7]+$ ]] && [ $((8#$value & 8#022)) -eq $((8#022)) ] || set_line /etc/login.defs '^[[:space:]]*UMASK[[:space:]]' 'UMASK 022'
+
+    log_fix_result "$id" "$name" "SUCCESS" "UMASK is 022 or stricter in shell profiles and login.defs"
+}
+
+latest_fix_u31() {
+    local id="U-31" name="홈디렉토리 소유자 및 권한 설정"
+    need_fix "$id" "$name" "remove other write on home directories and fix the owner of directories under /home" || return
+
+    local user uid home review=""
+    while IFS=: read -r user _ uid _ _ home _; do
+        [ "$uid" -ge 1000 ] && [ "$home" != "/" ] && [ -d "$home" ] || continue
+        if [ "$(stat -c %U "$home")" != "$user" ]; then
+            # root 소유(SFTP ChrootDirectory 등), 공유 디렉토리, /home 밖의 서비스 디렉토리는 자동 변경하지 않음
+            if [[ "$home" == /home/* ]] && [ "$(stat -c %U "$home")" != "root" ] && [ ! -L "$home" ] && [ "$(awk -F: -v h="$home" '$6 == h' /etc/passwd | wc -l)" -eq 1 ]; then
+                set_perm "$home" "$user" o-w
+            else
+                review="${review}${home}(${user}) "
+            fi
+        elif [ -n "$(find "$home" -maxdepth 0 -perm /002)" ]; then
+            set_perm "$home" "" o-w
+        fi
+    done < /etc/passwd
+
+    if [ -z "$review" ]; then
+        log_fix_result "$id" "$name" "SUCCESS" "Home directory owner/permissions corrected"
+    else
+        log_fix_result "$id" "$name" "MANUAL" "Home directory owner needs review: ${review}"
+    fi
+}
+
+latest_fix_u32() { latest_manual_fix "U-32" "홈 디렉토리로 지정한 디렉토리의 존재 관리" "Create the missing home directories or remove the accounts."; }
+latest_fix_u33() { latest_manual_fix "U-33" "숨겨진 파일 및 디렉토리 검색 및 제거" "Review the reported hidden files and remove unnecessary ones."; }
+latest_fix_u34() { fix_services "U-34" "Finger 서비스 비활성화" finger; }
+
+latest_fix_u35() {
+    local id="U-35" name="공유 서비스에 대한 익명 접근 제한 설정"
+    need_fix "$id" "$name" "set vsftpd anonymous_enable=NO and Samba guest ok = no, then restart active services. NFS anonuid/anongid needs manual review." || return
+
+    local vsftpd_conf="/etc/vsftpd/vsftpd.conf" smb_conf="/etc/samba/smb.conf"
+    if [ -f "$vsftpd_conf" ]; then
+        set_line "$vsftpd_conf" '^[[:space:]]*anonymous_enable[[:space:]]*=' 'anonymous_enable=NO'
+        systemctl try-restart vsftpd >/dev/null 2>&1
+    fi
+    if grep -Eiqs "$SAMBA_GUEST_REGEX" "$smb_conf"; then
+        backup_file "$smb_conf"
+        sed -i -E 's/^([[:space:]]*(guest ok|public)[[:space:]]*=[[:space:]]*)(yes|true|1)/\1no/I' "$smb_conf"
+        systemctl try-reload-or-restart smb >/dev/null 2>&1
+    fi
+    if nfs_exports | grep -Eq "$NFS_ANON_REGEX"; then
+        log_fix_result "$id" "$name" "MANUAL" "FTP/Samba anonymous access restricted. Review anonuid/anongid mappings in /etc/exports and /etc/exports.d."
+    else
+        log_fix_result "$id" "$name" "SUCCESS" "Anonymous access restricted for FTP/Samba"
+    fi
+}
+
+latest_fix_u36() { fix_services "U-36" "r 계열 서비스 비활성화" rlogin rsh rexec; }
 
 latest_fix_u37() {
-    local check_id="U-37"
-    local check_name="crontab 설정파일 권한 설정 미흡"
+    local id="U-37" name="crontab 설정파일 권한 설정 미흡"
+    need_fix "$id" "$name" "set cron/at files to root:root with mode 640 or stricter, and crontab/at commands to 750 (removes SUID; regular users can no longer use them)" || return
 
-    if ! latest_is_failed "$check_id" "U-22"; then
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "Already passed or N/A"
-        return
-    fi
-    if [ "$DRY_RUN" = true ]; then
-        log_fix_result "$check_id" "$check_name" "PLANNED" "Dry-run: would back up cron files where possible, set cron configuration ownership to root:root, set modes <=640, and remove world-write from /usr/bin/crontab."
-        return
-    fi
-
-    local file count=0
-    for file in /etc/crontab /etc/cron.allow /etc/cron.deny /etc/cron.d/* /var/spool/cron/*; do
-        [ -e "$file" ] || continue
-        [ -f "$file" ] && backup_file "$file"
-        chown root:root "$file" 2>/dev/null
-        chmod 640 "$file" 2>/dev/null
-        count=$((count + 1))
+    local file failed=""
+    # cron.hourly/daily/weekly/monthly의 스크립트는 실행 권한이 필요하므로 대상에서 제외
+    for file in /etc/crontab /etc/cron.allow /etc/cron.deny /etc/at.allow /etc/at.deny /etc/cron.d/* /var/spool/cron/*; do
+        [ -f "$file" ] || continue
+        backup_file "$file"
+        set_perm "$file" root:root u-x,g-wx,o-rwx || failed="${failed}${file} "
     done
-    if [ -e /usr/bin/crontab ]; then
-        chown root:root /usr/bin/crontab 2>/dev/null
-        chmod o-w /usr/bin/crontab 2>/dev/null
-        count=$((count + 1))
-    fi
+    for file in /usr/bin/crontab /usr/bin/at; do
+        [ -f "$file" ] || continue
+        set_perm "$file" root:root 750 || failed="${failed}${file} "
+    done
 
-    if [ "$count" -gt 0 ]; then
-        log_fix_result "$check_id" "$check_name" "SUCCESS" "Adjusted owner/permission on ${count} cron-related paths"
+    if [ -z "$failed" ]; then
+        log_fix_result "$id" "$name" "SUCCESS" "Adjusted owner/permission of cron and at files"
     else
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "No cron-related paths found"
+        log_fix_result "$id" "$name" "FAILED" "Could not change: ${failed}"
     fi
 }
 
-latest_fix_u58() {
-    local check_id="U-58"
-    local check_name="불필요한 SNMP 서비스 구동 점검"
-
-    if ! latest_is_failed "$check_id" "U-66"; then
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "Already passed or N/A"
+latest_fix_u38() { fix_services "U-38" "DoS 공격에 취약한 서비스 비활성화" "${DOS_SERVICES[@]}"; }
+latest_fix_u39() {
+    if latest_is_failed "U-39" && [ -n "$(nfs_exports)" ]; then
+        latest_manual_fix "U-39" "불필요한 NFS 서비스 비활성화" "NFS exports are configured; confirm no client uses them before disabling nfs-server."
         return
     fi
-    if [ "$DRY_RUN" = true ]; then
-        log_fix_result "$check_id" "$check_name" "PLANNED" "Dry-run: would stop and disable snmpd service when systemctl is available."
-        return
-    fi
+    fix_services "U-39" "불필요한 NFS 서비스 비활성화" nfs-server
+}
 
-    if command -v systemctl >/dev/null 2>&1; then
-        systemctl stop snmpd 2>/dev/null || true
-        systemctl disable snmpd 2>/dev/null || true
-    fi
+latest_fix_u40() {
+    local id="U-40" name="NFS 접근 통제"
+    need_fix "$id" "$name" "set root owner and mode 644 or stricter on /etc/exports and /etc/exports.d. Exports open to everyone need manual review." || return
 
-    if { command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet snmpd 2>/dev/null; } || pgrep -x snmpd >/dev/null 2>&1; then
-        log_fix_result "$check_id" "$check_name" "FAILED" "SNMP service is still running after stop/disable attempt"
+    local file
+    for file in /etc/exports /etc/exports.d/*.exports; do
+        [ -f "$file" ] && set_perm "$file" root:root u-x,go-wx
+    done
+    if nfs_exports | grep -Eq "$NFS_OPEN_REGEX"; then
+        log_fix_result "$id" "$name" "MANUAL" "Exports file permissions corrected. Restrict exports open to everyone to specific hosts, then run exportfs -ra."
     else
-        log_fix_result "$check_id" "$check_name" "SUCCESS" "SNMP service stopped/disabled or not active"
+        log_fix_result "$id" "$name" "SUCCESS" "Exports file owner/permissions corrected"
     fi
 }
 
-latest_fix_u60() {
-    latest_manual_fix "U-60" "SNMP Community String 복잡성 설정" "U-67" "Replace default/weak SNMP community strings with site-approved non-default values of length >= 10, or migrate to SNMPv3. Backup /etc/snmp/snmpd.conf before editing."
+latest_fix_u41() {
+    if latest_is_failed "U-41" && findmnt -n -t autofs -o TARGET 2>/dev/null | grep -qv '^/proc/'; then
+        latest_manual_fix "U-41" "불필요한 automountd 제거" "autofs mount points are in use; confirm they are not needed before disabling autofs."
+        return
+    fi
+    fix_services "U-41" "불필요한 automountd 제거" autofs
+}
+
+latest_fix_u42() {
+    # rpcbind를 중지하면 의존하는 NIS와 NFSv3도 함께 중단된다
+    if latest_is_failed "U-42" && { [ -n "$(findmnt -n -t nfs,nfs4 2>/dev/null)" ] || [ -n "$(nfs_exports)" ] || nis_in_use; }; then
+        latest_manual_fix "U-42" "불필요한 RPC 서비스 비활성화" "NFS or NIS is in use and may depend on rpcbind; check the dependency before disabling it."
+        return
+    fi
+    fix_services "U-42" "불필요한 RPC 서비스 비활성화" rpcbind
+}
+
+latest_fix_u43() {
+    if latest_is_failed "U-43" && nis_in_use; then
+        latest_manual_fix "U-43" "NIS, NIS+ 점검" "NIS is in use; migrate accounts to local or SSSD authentication before disabling it."
+        return
+    fi
+    fix_services "U-43" "NIS, NIS+ 점검" ypserv ypbind ypxfrd
+}
+latest_fix_u44() { fix_services "U-44" "tftp, talk 서비스 비활성화" tftp talk ntalk; }
+latest_fix_u45() { latest_manual_fix "U-45" "메일 서비스 버전 점검" "Check the mail server version and apply vendor updates."; }
+
+# sendmail.cf PrivacyOptions에 빠진 옵션 추가
+add_sendmail_privacy() {
+    local cf="/etc/mail/sendmail.cf" opt
+    backup_file "$cf"
+    grep -q '^O PrivacyOptions=' "$cf" || set_line "$cf" '^O PrivacyOptions=' 'O PrivacyOptions=authwarnings'
+    for opt in "$@"; do
+        grep -Eq "^O PrivacyOptions=.*${opt}" "$cf" || sed -i "/^O PrivacyOptions=/ s/[[:space:]]*\$/,${opt}/" "$cf"
+    done
+    systemctl try-restart sendmail >/dev/null 2>&1
+}
+
+latest_fix_u46() {
+    local id="U-46" name="일반 사용자의 메일 서비스 실행 방지"
+    need_fix "$id" "$name" "remove other-execute from postsuper/exiqgrep and add restrictqrun to sendmail.cf" || return
+
+    local file failed=""
+    for file in /usr/sbin/postsuper /usr/sbin/exiqgrep; do
+        [ -f "$file" ] || continue
+        set_perm "$file" "" o-x || failed="${failed}${file} "
+    done
+    [ -f /etc/mail/sendmail.cf ] && add_sendmail_privacy restrictqrun
+    if [ -z "$failed" ]; then
+        log_fix_result "$id" "$name" "SUCCESS" "Mail queue commands restricted. If sendmail.cf is generated from sendmail.mc, update sendmail.mc too."
+    else
+        log_fix_result "$id" "$name" "FAILED" "Could not change: ${failed}"
+    fi
+}
+
+latest_fix_u47() {
+    local id="U-47" name="스팸 메일 릴레이 제한"
+    need_fix "$id" "$name" "set Postfix smtpd_relay_restrictions to reject unauthorized destinations. Sendmail and open mynetworks need manual review." || return
+
+    if [ ! -f /etc/postfix/main.cf ] || postconf -xh mynetworks 2>/dev/null | grep -Eq '(^|[[:space:],])(0\.0\.0\.0/0|\[?::\]?/0)'; then
+        log_fix_result "$id" "$name" "MANUAL" "Restrict mail relay to approved hosts (Sendmail access map or Postfix mynetworks)."
+        return
+    fi
+    backup_file /etc/postfix/main.cf
+    if postconf -e 'smtpd_relay_restrictions = permit_mynetworks, permit_sasl_authenticated, reject_unauth_destination'; then
+        systemctl try-reload-or-restart postfix >/dev/null 2>&1
+        log_fix_result "$id" "$name" "SUCCESS" "Postfix relay restricted with reject_unauth_destination"
+    else
+        log_fix_result "$id" "$name" "FAILED" "postconf could not update /etc/postfix/main.cf"
+    fi
+}
+
+latest_fix_u48() {
+    local id="U-48" name="expn, vrfy 명령어 제한"
+    need_fix "$id" "$name" "set Postfix disable_vrfy_command=yes and add noexpn/novrfy to sendmail.cf" || return
+
+    if [ -f /etc/postfix/main.cf ]; then
+        backup_file /etc/postfix/main.cf
+        postconf -e 'disable_vrfy_command = yes' || { log_fix_result "$id" "$name" "FAILED" "postconf could not update /etc/postfix/main.cf"; return; }
+        systemctl try-reload-or-restart postfix >/dev/null 2>&1
+    fi
+    [ -f /etc/mail/sendmail.cf ] && add_sendmail_privacy noexpn novrfy
+    log_fix_result "$id" "$name" "SUCCESS" "EXPN/VRFY restricted. If sendmail.cf is generated from sendmail.mc, update sendmail.mc too."
+}
+
+latest_fix_u49() { latest_manual_fix "U-49" "DNS 보안 버전 패치" "Check the BIND version and apply vendor updates."; }
+latest_fix_u50() { latest_manual_fix "U-50" "DNS Zone Transfer 설정" "Set BIND allow-transfer to none or to the secondary DNS servers, then run named-checkconf and reload named."; }
+latest_fix_u51() { latest_manual_fix "U-51" "DNS 서비스의 취약한 동적 업데이트 설정 금지" "Set BIND allow-update to none or restrict it to authenticated/approved hosts."; }
+
+latest_fix_u52() {
+    if latest_is_failed "U-52" && ! systemctl is-active --quiet sshd 2>/dev/null; then
+        latest_manual_fix "U-52" "Telnet 서비스 비활성화" "sshd is not running; start SSH before disabling Telnet to keep remote access."
+        return
+    fi
+    fix_services "U-52" "Telnet 서비스 비활성화" telnet
+}
+
+latest_fix_u53() {
+    local id="U-53" name="FTP 서비스 정보 노출 제한"
+    need_fix "$id" "$name" "set a vsftpd ftpd_banner without product information. Other FTP servers need manual review." || return
+
+    if [ ! -f /etc/vsftpd/vsftpd.conf ]; then
+        log_fix_result "$id" "$name" "MANUAL" "Configure the FTP banner to hide product/version information."
+        return
+    fi
+    set_line /etc/vsftpd/vsftpd.conf '^[[:space:]]*ftpd_banner[[:space:]]*=' 'ftpd_banner=Authorized users only. Unauthorized access is prohibited.'
+    systemctl try-restart vsftpd >/dev/null 2>&1
+    log_fix_result "$id" "$name" "SUCCESS" "vsftpd banner configured"
+}
+
+latest_fix_u54() { fix_services "U-54" "암호화되지 않는 FTP 서비스 비활성화" vsftpd proftpd pure-ftpd; }
+
+latest_fix_u55() {
+    local id="U-55" name="FTP 계정 Shell 제한"
+    need_fix "$id" "$name" "set the ftp account shell to /sbin/nologin" || return
+
+    backup_file /etc/passwd
+    if usermod -s /sbin/nologin ftp >/dev/null 2>&1; then
+        log_fix_result "$id" "$name" "SUCCESS" "ftp account shell set to /sbin/nologin"
+    else
+        log_fix_result "$id" "$name" "FAILED" "Could not change the ftp account shell"
+    fi
+}
+
+latest_fix_u56() { latest_manual_fix "U-56" "FTP 서비스 접근 제어 설정" "Restrict FTP access by approved users, groups, and source addresses."; }
+
+latest_fix_u57() {
+    local id="U-57" name="Ftpusers 파일 설정"
+    need_fix "$id" "$name" "add root to the ftpusers files" || return
+
+    local file
+    for file in /etc/ftpusers /etc/vsftpd/ftpusers /etc/vsftpd.ftpusers; do
+        [ -f "$file" ] || continue
+        set_line "$file" '^[[:space:]]*#?[[:space:]]*root[[:space:]]*$' 'root'
+    done
+    log_fix_result "$id" "$name" "SUCCESS" "root blocked in ftpusers"
+}
+
+latest_fix_u58() { fix_services "U-58" "불필요한 SNMP 서비스 구동 점검" snmpd; }
+latest_fix_u59() { latest_manual_fix "U-59" "안전한 SNMP 버전 사용" "Migrate SNMP to v3 and remove v1/v2 community settings."; }
+latest_fix_u60() { latest_manual_fix "U-60" "SNMP Community String 복잡성 설정" "Replace default/weak SNMP community strings with site-approved non-default values of length >= 10, or migrate to SNMPv3. Backup /etc/snmp/snmpd.conf before editing."; }
+latest_fix_u61() { latest_manual_fix "U-61" "SNMP Access Control 설정" "Restrict SNMP users/communities to approved managers and views."; }
+
+latest_fix_u62() {
+    local id="U-62" name="로그인 시 경고 메시지 설정"
+    need_fix "$id" "$name" "write a warning message to /etc/motd, /etc/issue, /etc/issue.net and set the sshd Banner if none is configured" || return
+
+    local file
+    for file in /etc/motd /etc/issue /etc/issue.net; do
+        backup_file "$file"
+        echo "Authorized users only. Unauthorized access is strictly prohibited and may be subject to legal action." > "$file"
+    done
+    # 이미 지정된 SSH Banner는 유지
+    if [ ! -f /etc/ssh/sshd_config ] || ! sshd -T 2>/dev/null | grep -qx 'banner none' || set_sshd_option Banner /etc/issue.net; then
+        log_fix_result "$id" "$name" "SUCCESS" "Login warning message configured"
+    else
+        log_fix_result "$id" "$name" "FAILED" "Warning message files written, but the sshd Banner could not be applied"
+    fi
 }
 
 latest_fix_u63() {
-    local check_id="U-63"
-    local check_name="sudo 명령어 접근 관리"
+    local id="U-63" name="sudo 명령어 접근 관리"
+    need_fix "$id" "$name" "back up sudoers files, set sudoers ownership to root:root, enforce mode 440 on sudoers files, and flag NOPASSWD rules for manual review." || return
 
-    if ! latest_is_failed "$check_id" ""; then
-        log_fix_result "$check_id" "$check_name" "SKIPPED" "Already passed or N/A"
-        return
-    fi
-    if [ "$DRY_RUN" = true ]; then
-        log_fix_result "$check_id" "$check_name" "PLANNED" "Dry-run: would back up sudoers files, set sudoers ownership to root:root, enforce mode 440 on sudoers files, and flag NOPASSWD rules for manual review."
-        return
-    fi
-
-    [ -f /etc/sudoers ] || { log_fix_result "$check_id" "$check_name" "FAILED" "/etc/sudoers not found"; return; }
+    [ -f /etc/sudoers ] || { log_fix_result "$id" "$name" "FAILED" "/etc/sudoers not found"; return; }
     local files=(/etc/sudoers) file nopasswd=false
     if [ -d /etc/sudoers.d ]; then
-        chown root:root /etc/sudoers.d 2>/dev/null
-        chmod go-w /etc/sudoers.d 2>/dev/null
+        set_perm /etc/sudoers.d root:root go-w
         while IFS= read -r file; do files+=("$file"); done < <(find /etc/sudoers.d -maxdepth 1 -type f ! -name '*~' ! -name '*.bak' 2>/dev/null | sort)
     fi
 
     for file in "${files[@]}"; do
-        [ -f "$file" ] || continue
         backup_file "$file"
-        chown root:root "$file" 2>/dev/null
-        chmod 440 "$file" 2>/dev/null
-        if awk '
-            /^[[:space:]]*($|#)/ { next }
-            /NOPASSWD[[:space:]]*:/ { found=1 }
-            END { exit found ? 0 : 1 }
-        ' "$file" 2>/dev/null; then
-            nopasswd=true
-        fi
+        set_perm "$file" root:root 440
+        grep -Eq '^[[:space:]]*[^#[:space:]].*NOPASSWD[[:space:]]*:' "$file" && nopasswd=true
     done
 
     if [ "$nopasswd" = true ]; then
-        log_fix_result "$check_id" "$check_name" "MANUAL" "sudoers owner/mode remediated; NOPASSWD sudo rules require policy review and manual removal"
+        log_fix_result "$id" "$name" "MANUAL" "sudoers owner/mode remediated; NOPASSWD sudo rules require policy review and manual removal"
     else
-        log_fix_result "$check_id" "$check_name" "SUCCESS" "sudoers files protected with root ownership and restrictive permissions"
+        log_fix_result "$id" "$name" "SUCCESS" "sudoers files protected with root ownership and restrictive permissions"
     fi
 }
 
-latest_fix_u64() {
-    latest_manual_fix "U-64" "주기적 보안 패치 및 벤더 권고사항 적용" "U-42" "Review vendor advisories and apply security updates through a controlled change window, for example dnf update --security on Rocky/RHEL systems."
+latest_fix_u64() { latest_manual_fix "U-64" "주기적 보안 패치 및 벤더 권고사항 적용" "Review vendor advisories and apply security updates through a controlled change window, for example dnf update --security on Rocky/RHEL systems."; }
+
+latest_fix_u65() {
+    local id="U-65" name="NTP 및 시각 동기화 설정"
+    need_fix "$id" "$name" "enable and start chronyd with its current time sources" || return
+
+    if systemctl enable --now chronyd >/dev/null 2>&1; then
+        log_fix_result "$id" "$name" "SUCCESS" "chronyd enabled with its current time sources"
+    else
+        log_fix_result "$id" "$name" "MANUAL" "chronyd could not be started. Install chrony and configure approved time sources."
+    fi
 }
 
-latest_fix_u01() { latest_run_legacy_fix "U-01" "root 계정 원격 접속 제한" "U-01" fix_u01; }
-# latest_fix_u02 is implemented directly above.
-# latest_fix_u03 is implemented directly above.
-latest_fix_u04() { latest_run_legacy_fix "U-04" "비밀번호 파일 보호" "U-04" fix_u04; }
-latest_fix_u05() { latest_run_legacy_fix "U-05" "root 이외의 UID가 ‘0’ 금지" "U-44" fix_u44; }
-latest_fix_u06() { latest_run_legacy_fix "U-06" "사용자 계정 su 기능 제한" "U-45" fix_u45; }
-latest_fix_u07() { latest_run_legacy_fix "U-07" "불필요한 계정 제거" "U-49" fix_u49; }
-latest_fix_u08() { latest_run_legacy_fix "U-08" "관리자 그룹에 최소한의 계정 포함" "U-50" fix_u50; }
-latest_fix_u09() { latest_run_legacy_fix "U-09" "계정이 존재하지 않는 GID 금지" "U-51" fix_u51; }
-latest_fix_u10() { latest_run_legacy_fix "U-10" "동일한 UID 금지" "U-52" fix_u52; }
-latest_fix_u11() { latest_run_legacy_fix "U-11" "사용자 Shell 점검" "U-53" fix_u53; }
-# latest_fix_u12 is implemented directly above.
-latest_fix_u13() { latest_manual_fix "U-13" "안전한 비밀번호 암호화 알고리즘 사용" "" "Configure SHA-256/SHA-512/yescrypt password hashing policy and rotate weak hashes."; }
-latest_fix_u14() { latest_run_legacy_fix "U-14" "root 홈, 패스 디렉터리 권한 및 패스 설정" "U-05" fix_u05; }
-latest_fix_u15() { latest_run_legacy_fix "U-15" "파일 및 디렉터리 소유자 설정" "U-06" fix_u06; }
-latest_fix_u16() { latest_run_legacy_fix "U-16" "/etc/passwd 파일 소유자 및 권한 설정" "U-07" fix_u07; }
-latest_fix_u17() { latest_manual_fix "U-17" "시스템 시작 스크립트 권한 설정" "" "Set startup scripts to root ownership and remove group/world write permissions after service impact review."; }
-latest_fix_u18() { latest_run_legacy_fix "U-18" "/etc/shadow 파일 소유자 및 권한 설정" "U-08" fix_u08; }
-latest_fix_u19() { latest_run_legacy_fix "U-19" "/etc/hosts 파일 소유자 및 권한 설정" "U-09" fix_u09; }
-latest_fix_u20() { latest_run_legacy_fix "U-20" "/etc/(x)inetd.conf 파일 소유자 및 권한 설정" "U-10" fix_u10; }
-latest_fix_u21() { latest_run_legacy_fix "U-21" "/etc/(r)syslog.conf 파일 소유자 및 권한 설정" "U-11" fix_u11; }
-latest_fix_u22() { latest_run_legacy_fix "U-22" "/etc/services 파일 소유자 및 권한 설정" "U-12" fix_u12; }
-latest_fix_u23() { latest_run_legacy_fix "U-23" "SUID, SGID, Sticky bit 설정 파일 점검" "U-13" fix_u13; }
-latest_fix_u24() { latest_run_legacy_fix "U-24" "사용자, 시스템 환경변수 파일 소유자 및 권한 설정" "U-14" fix_u14; }
-latest_fix_u25() { latest_run_legacy_fix "U-25" "world writable 파일 점검" "U-15" fix_u15; }
-latest_fix_u26() { latest_run_legacy_fix "U-26" "/dev에 존재하지 않는 device 파일 점검" "U-16" fix_u16; }
-latest_fix_u27() { latest_run_legacy_fix "U-27" "\$HOME/.rhosts, hosts.equiv 사용 금지" "U-17" fix_u17; }
-latest_fix_u28() { latest_run_legacy_fix "U-28" "접속 IP 및 포트 제한" "U-18" fix_u18; }
-latest_fix_u29() { latest_run_legacy_fix "U-29" "hosts.lpd 파일 소유자 및 권한 설정" "U-55" fix_u55; }
-latest_fix_u30() { latest_run_legacy_fix "U-30" "UMASK 설정 관리" "U-56" fix_u56; }
-latest_fix_u31() { latest_run_legacy_fix "U-31" "홈디렉토리 소유자 및 권한 설정" "U-57" fix_u57; }
-latest_fix_u32() { latest_run_legacy_fix "U-32" "홈 디렉토리로 지정한 디렉토리의 존재 관리" "U-58" fix_u58; }
-latest_fix_u33() { latest_run_legacy_fix "U-33" "숨겨진 파일 및 디렉토리 검색 및 제거" "U-59" fix_u59; }
-latest_fix_u34() { latest_run_legacy_fix "U-34" "Finger 서비스 비활성화" "U-19" fix_u19; }
-latest_fix_u35() { latest_run_legacy_fix "U-35" "공유 서비스에 대한 익명 접근 제한 설정" "U-20" fix_u20; }
-latest_fix_u36() { latest_run_legacy_fix "U-36" "r 계열 서비스 비활성화" "U-21" fix_u21; }
-# latest_fix_u37 is implemented directly above.
-latest_fix_u38() { latest_run_legacy_fix "U-38" "DoS 공격에 취약한 서비스 비활성화" "U-23" fix_u23; }
-latest_fix_u39() { latest_run_legacy_fix "U-39" "불필요한 NFS 서비스 비활성화" "U-24" fix_u24; }
-latest_fix_u40() { latest_run_legacy_fix "U-40" "NFS 접근 통제" "U-25" fix_u25; }
-latest_fix_u41() { latest_run_legacy_fix "U-41" "불필요한 automountd 제거" "U-26" fix_u26; }
-latest_fix_u42() { latest_run_legacy_fix "U-42" "불필요한 RPC 서비스 비활성화" "U-27" fix_u27; }
-latest_fix_u43() { latest_run_legacy_fix "U-43" "NIS, NIS+ 점검" "U-28" fix_u28; }
-latest_fix_u44() { latest_run_legacy_fix "U-44" "tftp, talk 서비스 비활성화" "U-29" fix_u29; }
-latest_fix_u45() { latest_run_legacy_fix "U-45" "메일 서비스 버전 점검" "U-30" fix_u30; }
-latest_fix_u46() { latest_run_legacy_fix "U-46" "일반 사용자의 메일 서비스 실행 방지" "U-32" fix_u32; }
-latest_fix_u47() { latest_run_legacy_fix "U-47" "스팸 메일 릴레이 제한" "U-31" fix_u31; }
-latest_fix_u48() { latest_run_legacy_fix "U-48" "expn, vrfy 명령어 제한" "U-70" fix_u70; }
-latest_fix_u49() { latest_run_legacy_fix "U-49" "DNS 보안 버전 패치" "U-33" fix_u33; }
-latest_fix_u50() { latest_run_legacy_fix "U-50" "DNS Zone Transfer 설정" "U-34" fix_u34; }
-latest_fix_u51() { latest_manual_fix "U-51" "DNS 서비스의 취약한 동적 업데이트 설정 금지" "" "Set BIND allow-update to none or restrict it to authenticated/approved hosts."; }
-latest_fix_u52() { latest_manual_fix "U-52" "Telnet 서비스 비활성화" "" "Disable telnet.socket/telnet service and use SSH."; }
-latest_fix_u53() { latest_manual_fix "U-53" "FTP 서비스 정보 노출 제한" "" "Configure FTP banner and response settings to avoid product/version disclosure."; }
-latest_fix_u54() { latest_run_legacy_fix "U-54" "암호화되지 않는 FTP 서비스 비활성화" "U-61" fix_u61; }
-latest_fix_u55() { latest_run_legacy_fix "U-55" "FTP 계정 Shell 제한" "U-62" fix_u62; }
-latest_fix_u56() { latest_manual_fix "U-56" "FTP 서비스 접근 제어 설정" "" "Restrict FTP access by approved users, groups, and source addresses."; }
-latest_fix_u57() { latest_run_legacy_fix "U-57" "Ftpusers 파일 설정" "U-64" fix_u64; }
-# latest_fix_u58 is implemented directly above.
-latest_fix_u59() { latest_manual_fix "U-59" "안전한 SNMP 버전 사용" "" "Migrate SNMP to v3 and remove v1/v2 community settings."; }
-# latest_fix_u60 is implemented directly above.
-latest_fix_u61() { latest_manual_fix "U-61" "SNMP Access Control 설정" "" "Restrict SNMP users/communities to approved managers and views."; }
-latest_fix_u62() { latest_run_legacy_fix "U-62" "로그인 시 경고 메시지 설정" "U-68" fix_u68; }
-# latest_fix_u63 is implemented directly above.
-# latest_fix_u64 is implemented directly above.
-latest_fix_u65() { latest_manual_fix "U-65" "NTP 및 시각 동기화 설정" "" "Enable chronyd/ntpd or systemd-timesyncd with approved time sources."; }
-latest_fix_u66() { latest_run_legacy_fix "U-66" "정책에 따른 시스템 로깅 설정" "U-72" fix_u72; }
-latest_fix_u67() { latest_manual_fix "U-67" "로그 디렉터리 소유자 및 권한 설정" "" "Set log directories to root-owned, remove world-write permissions, and preserve application-specific ownership exceptions."; }
+latest_fix_u66() {
+    local id="U-66" name="정책에 따른 시스템 로깅 설정"
+    need_fix "$id" "$name" "enable and start rsyslog. Missing logging rules need manual review." || return
 
+    if ! systemctl enable --now rsyslog >/dev/null 2>&1; then
+        log_fix_result "$id" "$name" "MANUAL" "rsyslog could not be started. Install rsyslog and check its configuration."
+    elif ! grep -v '^#' /etc/rsyslog.conf | grep -Eq '\*\.\*|auth|authpriv|daemon|kern|mail'; then
+        log_fix_result "$id" "$name" "MANUAL" "rsyslog is running, but /etc/rsyslog.conf has no logging rules. Restore them according to policy."
+    else
+        log_fix_result "$id" "$name" "SUCCESS" "rsyslog enabled and running"
+    fi
+}
+
+latest_fix_u67() {
+    local id="U-67" name="로그 디렉터리 소유자 및 권한 설정"
+    need_fix "$id" "$name" "set /var/log to root:root and remove excess permissions from its top-level log files. Files owned by service accounts need manual review." || return
+
+    local file review
+    set_perm /var/log root:root go-w
+    # 권한을 빼기만 하므로 640 파일이 644로 완화되지 않는다.
+    while IFS= read -r -d '' file; do
+        set_perm "$file" "" u-x,go-wx
+    done < <(find /var/log -maxdepth 1 -type f \( -perm /002 -o \( -perm /133 ! -name 'wtmp*' ! -name 'btmp*' ! -name 'lastlog*' \) \) -print0 2>/dev/null)
+    review=$(find /var/log -maxdepth 1 -type f ! -user root -print 2>/dev/null | tr '\n' ' ')
+
+    if [ -z "$review" ]; then
+        log_fix_result "$id" "$name" "SUCCESS" "Log directory owner/permissions corrected"
+    else
+        log_fix_result "$id" "$name" "MANUAL" "Permissions corrected. Files owned by service accounts need review (changing the owner can stop logging): ${review}"
+    fi
+}
 
 #===============================================================================
 # 메인 실행 로직
@@ -2172,6 +1327,13 @@ latest_fix_u67() { latest_manual_fix "U-67" "로그 디렉터리 소유자 및 �
 main() {
     # 파라미터 파싱 (--version, --help는 여기서 처리)
     parse_args "$@"
+
+    # -f로 지정한 파일이 없으면 다른 결과로 조치하지 않고 중단
+    if [ -n "$CHECK_RESULT_FILE" ] && [ ! -f "$CHECK_RESULT_FILE" ]; then
+        echo -e "${RED}[ERROR] Check result file not found: $CHECK_RESULT_FILE${NC}"
+        exit 1
+    fi
+    [ -n "$CHECK_RESULT_FILE" ] || CHECK_RESULT_FILE=$(find_check_result)
 
     if [ "$QUIET" != true ]; then
         echo -e "${BLUE}================================================================================${NC}"
@@ -2198,7 +1360,7 @@ main() {
 
     # 점검 결과 파일이 없으면 점검 스크립트 실행
     if [ -z "$CHECK_RESULT_FILE" ] || [ ! -f "$CHECK_RESULT_FILE" ]; then
-        [ "$QUIET" = true ] || echo -e "${YELLOW}[INFO] No check result file provided. Running vulnerability check first...${NC}"
+        [ "$QUIET" = true ] || echo -e "${YELLOW}[INFO] No check result file for this host. Running vulnerability check first...${NC}"
 
         if [ ! -f "$CHECK_SCRIPT" ]; then
             echo -e "${RED}[ERROR] Check script not found: $CHECK_SCRIPT${NC}"
@@ -2210,11 +1372,9 @@ main() {
         [ "$QUIET" = true ] && check_args+=(--quiet)
         [ "$NO_COLOR" = true ] && check_args+=(--no-color)
         bash "$CHECK_SCRIPT" "${check_args[@]}"
+        CHECK_RESULT_FILE=$(find_check_result)
 
-        # 가장 최근 생성된 결과 파일 찾기
-        CHECK_RESULT_FILE=$(ls -t ${HOSTNAME}_*_result.txt 2>/dev/null | head -1)
-
-        if [ -z "$CHECK_RESULT_FILE" ] || [ ! -f "$CHECK_RESULT_FILE" ]; then
+        if [ ! -f "$CHECK_RESULT_FILE" ]; then
             echo -e "${RED}[ERROR] Failed to create check result file${NC}"
             exit 1
         fi
@@ -2225,9 +1385,21 @@ main() {
         fi
     else
         if [ "$QUIET" != true ]; then
-            echo -e "${BLUE}[INFO] Using existing check result file: $CHECK_RESULT_FILE${NC}"
+            echo -e "${BLUE}[INFO] Using existing check result file: $CHECK_RESULT_FILE ($(date -r "$CHECK_RESULT_FILE" '+%Y-%m-%d %H:%M:%S'))${NC}"
             echo ""
         fi
+    fi
+
+    # v26.05.01 이전 결과는 항목 번호의 의미가 달라 잘못된 조치로 이어지므로 거부
+    if grep -Eq '^\[U-(68|69|70|71|72|73|74)\]' "$CHECK_RESULT_FILE"; then
+        echo -e "${RED}[ERROR] $CHECK_RESULT_FILE uses the old item numbering. Run linux_vuln_check.sh again.${NC}"
+        exit 1
+    fi
+
+    # 중단된 점검 결과에는 빠진 항목이 있어 취약한 항목을 건너뛰게 되므로 거부
+    if ! grep -q '^Assessment Completed:' "$CHECK_RESULT_FILE"; then
+        echo -e "${RED}[ERROR] $CHECK_RESULT_FILE is incomplete (the check did not finish). Run linux_vuln_check.sh again.${NC}"
+        exit 1
     fi
 
     # 조치 결과 파일 초기화

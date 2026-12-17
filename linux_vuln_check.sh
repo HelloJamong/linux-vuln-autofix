@@ -3,7 +3,7 @@
 # Rocky Linux 8.10/9.x 보안 취약점 점검 스크립트
 #
 # 설명: 시스템의 보안 취약점을 점검하고 결과를 파일로 저장합니다.
-# 출력: hostname_YYMMDD_hhmmss_result.txt 형식의 결과 파일
+# 출력: 실행한 디렉토리에 result_호스트명_IP_YYMMDD.txt 형식의 결과 파일
 # 버전: 26.06.00
 #===============================================================================
 
@@ -22,8 +22,12 @@ NC='\033[0m' # No Color
 HOSTNAME=$(hostname)
 DATE=$(date +%y%m%d)
 TIME=$(date +%H%M%S)
-RESULT_FILE="${HOSTNAME}_${DATE}_${TIME}_result.txt"
-SCRIPT_DIR=$(dirname "$(readlink -f "$0")")
+IP_ADDR=$(ip -4 route get 1.1.1.1 2>/dev/null | sed -nE 's/.* src ([0-9.]+).*/\1/p')  # 기본 경로의 IP (패킷 전송 없음)
+IP_ADDR="${IP_ADDR:-$(hostname -I 2>/dev/null | awk '{print $1}')}"
+IP_ADDR="${IP_ADDR:-noip}"
+RESULT_FILE="result_${HOSTNAME}_${IP_ADDR}_${DATE}.txt"
+# 같은 날 다시 실행하면 이전 결과를 덮어쓰지 않도록 시각을 붙인다
+[ -e "$RESULT_FILE" ] && RESULT_FILE="${RESULT_FILE%.txt}_${TIME}.txt"
 QUIET=false
 NO_COLOR=false
 
@@ -31,7 +35,7 @@ NO_COLOR=false
 OS_ID="unknown"
 OS_VERSION_ID="unknown"
 OS_PRETTY_NAME="unknown"
-OS_MAJOR_VERSION="26.06.00"
+OS_MAJOR_VERSION="unknown"
 CAP_SYSTEMCTL="false"
 CAP_SYSTEMD_RUNTIME="false"
 CAP_AUTHSELECT="false"
@@ -43,6 +47,13 @@ CAP_TIME_SYNC="none"
 CAP_CRYPTO_POLICIES="false"
 CAP_SELINUX="unknown"
 CAP_NETWORK_TOOL="unknown"
+# 점검/조치 공통 기준 (linux_vuln_fix.sh와 같은 값을 유지)
+NOLOGIN_ACCOUNTS=(daemon bin sys adm listen nobody noaccess diag operator games gopher)
+DOS_SERVICES=(echo echo-stream echo-dgram discard discard-stream discard-dgram daytime daytime-stream daytime-dgram chargen chargen-stream chargen-dgram)
+UNSAFE_PATH_REGEX="^[[:space:]]*(export[[:space:]]+)?PATH=([\"']?\.?:|.*:\.?(:|[\"']?([[:space:];]|$)))"
+SAMBA_GUEST_REGEX='^[[:space:]]*(guest ok|public)[[:space:]]*=[[:space:]]*(yes|true|1)'
+NFS_ANON_REGEX='^[^#]*anon[ug]id=[0-9]'
+NFS_OPEN_REGEX='\*|everyone|(^|[[:space:]])(0\.0\.0\.0(/0(\.0\.0\.0)?)?|::/0)(\(|[[:space:]]|$)|[[:space:]]\(|^[[:space:]]*[^[:space:]]+([[:space:]]+-[^[:space:]]*)?[[:space:]]*$'
 
 usage() {
     local exit_code="${1:-0}"
@@ -58,11 +69,12 @@ Options:
 
 Description:
     This script assesses Linux security vulnerabilities and writes the result
-    to a timestamped report file by default.
+    to result_HOSTNAME_IP_YYMMDD.txt in the current directory by default.
+    If that file already exists, _hhmmss is added to the name.
 
 Examples:
     sudo $0
-    sudo $0 --output hostname_YYMMDD_hhmmss_result.txt
+    sudo $0 --output my_result.txt
 
 EOF
     exit "$exit_code"
@@ -142,7 +154,7 @@ check_os_environment() {
     OS_ID="${ID:-unknown}"
     OS_VERSION_ID="${VERSION_ID:-unknown}"
     OS_PRETTY_NAME="${PRETTY_NAME:-${NAME:-unknown}}"
-    OS_MAJOR_VERSION="26.06.00"
+    OS_MAJOR_VERSION="$major_version"
     if [ "$major_version" = "8" ] && [ "$VERSION_ID" != "8.10" ]; then
         echo -e "${RED}[ERROR] Unsupported OS version: $VERSION_ID${NC}"
         echo -e "${RED}[ERROR] This script is designed for Rocky Linux 8.10 or 9.x.${NC}"
@@ -2936,6 +2948,58 @@ latest_run_legacy_check() {
     [ -z "$detail" ] && detail="Legacy check ${legacy_func} produced no parseable result"
     log_result "$new_id" "$new_name" "$status" "$detail"
 }
+# service/socket 유닛이나 xinetd 항목이 켜져 있으면 0
+service_on() {
+    systemctl is-active --quiet "$1.service" "$1.socket" 2>/dev/null && return 0
+    systemctl is-enabled "$1.service" "$1.socket" 2>/dev/null | grep -q '^enabled' && return 0
+    [ -f "/etc/xinetd.d/$1" ] && ! grep -Eq '^[[:space:]]*disable[[:space:]]*=[[:space:]]*yes' "/etc/xinetd.d/$1"
+}
+# 파일 권한에 max(8진수)를 넘는 비트가 하나라도 있으면 0 (622는 644를 넘는 것으로 판단)
+mode_exceeds() {
+    [ -n "$(find -L "$1" -maxdepth 0 -perm "/$(printf '%o' $((8#7777 & ~8#$2)))" 2>/dev/null)" ]
+}
+
+# /etc/exports와 /etc/exports.d의 활성 공유 설정 출력
+nfs_exports() {
+    grep -hEv '^[[:space:]]*(#|$)' /etc/exports /etc/exports.d/*.exports 2>/dev/null
+}
+
+# 켜져 있는 서비스가 하나라도 있으면 FAIL
+check_services_off() {
+    local check_id="$1" check_name="$2" risk_level="$3" svc on=""
+    shift 3
+    for svc in "$@"; do
+        service_on "$svc" && on="${on}${svc} "
+    done
+    if [ -z "$on" ]; then
+        log_result "$check_id" "$check_name" "PASS" "[Risk: ${risk_level}] Not active or enabled: $*"
+    else
+        log_result "$check_id" "$check_name" "FAIL" "[Risk: ${risk_level}] Active or enabled services: ${on}"
+    fi
+}
+
+is_nologin_shell() {
+    case "$1" in
+        */nologin|*/false) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# system-auth와 password-auth(sshd가 사용) 모두 pam_faillock이 연결되고, 인라인 deny가 있으면 1-5인지 확인
+pam_faillock_ok() {
+    local file lines value
+    for file in /etc/pam.d/system-auth /etc/pam.d/password-auth; do
+        lines=$(grep -Es '^[[:space:]]*auth.*pam_faillock\.so' "$file") || return 1
+        while IFS= read -r value; do
+            [[ "$value" =~ ^[1-5]$ ]] || return 1
+        done < <(grep -oP '\bdeny=\K[0-9]+' <<< "$lines")
+    done
+}
+
+# 그룹 제한용 pam_wheel(required/requisite, trust·deny 제외)이 활성화돼 있으면 0
+pam_wheel_ok() {
+    grep -Es '^[[:space:]]*auth[[:space:]]+(required|requisite)[[:space:]]+pam_wheel\.so' /etc/pam.d/su | grep -Eqv '[[:space:]](trust|deny)([[:space:]]|$)'
+}
 
 latest_check_u13() {
     local check_id="U-13"
@@ -2979,10 +3043,11 @@ latest_check_u02() {
     local fail_reasons="" pass_details=""
 
     local pwquality_files=()
-    [ -f "$pwquality_conf" ] && pwquality_files+=("$pwquality_conf")
+    # conf.d를 먼저 읽고 pwquality.conf가 마지막에 덮어쓴다 (pwquality.conf(5))
     if [ -d /etc/security/pwquality.conf.d ]; then
         while IFS= read -r file; do pwquality_files+=("$file"); done < <(find /etc/security/pwquality.conf.d -maxdepth 1 -type f -name '*.conf' 2>/dev/null | sort)
     fi
+    [ -f "$pwquality_conf" ] && pwquality_files+=("$pwquality_conf")
     local pam_fallback=false pam_pwquality_line=""
     if [ ${#pwquality_files[@]} -eq 0 ]; then
         # Rocky 8 / pwquality.conf 없는 경우: pam.d inline 설정 확인
@@ -3026,15 +3091,33 @@ latest_check_u02() {
         ocredit=$(get_pwquality_value ocredit)
     fi
 
-    if [[ "$minlen" =~ ^[0-9]+$ ]] && [ "$minlen" -ge 9 ]; then
+    if [[ "$minlen" =~ ^[0-9]+$ ]] && [ "$minlen" -ge 8 ]; then
         pass_details="${pass_details}minlen=${minlen}, "
     else
-        fail_reasons="${fail_reasons}minlen < 9 (${minlen:-not set}); "
+        fail_reasons="${fail_reasons}minlen < 8 (${minlen:-not set}); "
     fi
     if [[ "$dcredit" =~ ^-?[0-9]+$ ]] && [ "$dcredit" -lt 0 ]; then pass_details="${pass_details}digit required, "; else fail_reasons="${fail_reasons}digit requirement missing (dcredit=${dcredit:-not set}); "; fi
     if [[ "$ucredit" =~ ^-?[0-9]+$ ]] && [ "$ucredit" -lt 0 ]; then pass_details="${pass_details}uppercase required, "; else fail_reasons="${fail_reasons}uppercase requirement missing (ucredit=${ucredit:-not set}); "; fi
     if [[ "$lcredit" =~ ^-?[0-9]+$ ]] && [ "$lcredit" -lt 0 ]; then pass_details="${pass_details}lowercase required, "; else fail_reasons="${fail_reasons}lowercase requirement missing (lcredit=${lcredit:-not set}); "; fi
     if [[ "$ocredit" =~ ^-?[0-9]+$ ]] && [ "$ocredit" -lt 0 ]; then pass_details="${pass_details}special char required, "; else fail_reasons="${fail_reasons}special char requirement missing (ocredit=${ocredit:-not set}); "; fi
+
+    if [ "$pam_fallback" = "true" ]; then
+        echo "$pam_pwquality_line" | grep -q 'enforce_for_root' || fail_reasons="${fail_reasons}enforce_for_root not set; "
+    else
+        grep -Eqs '^[[:space:]]*enforce_for_root' "${pwquality_files[@]}" || fail_reasons="${fail_reasons}enforce_for_root not set; "
+    fi
+
+    # 최근 비밀번호 기억 4회 이상. pwhistory.conf는 PAM에 pam_pwhistory가 있어야 적용된다.
+    local history_line remember
+    history_line=$(grep -Es '^[[:space:]]*password.*(pam_pwhistory\.so|pam_unix\.so.*remember=)' /etc/pam.d/system-auth | head -1)
+    if [ -z "$history_line" ]; then
+        fail_reasons="${fail_reasons}password history is not enabled in PAM; "
+    else
+        remember=$(echo "$history_line" | grep -oP 'remember=\K[0-9]+')
+        [ -z "$remember" ] && remember=$(grep -Es '^[[:space:]]*remember[[:space:]]*=' /etc/security/pwhistory.conf | tail -1 | grep -oE '[0-9]+')
+        remember="${remember:-10}"  # pam_pwhistory 기본값
+        if [ "$remember" -ge 4 ]; then pass_details="${pass_details}remember=${remember}, "; else fail_reasons="${fail_reasons}remember < 4 (${remember}); "; fi
+    fi
 
     if [ -f "$login_defs" ]; then
         pass_max_days=$(awk '$1=="PASS_MAX_DAYS" {print $2}' "$login_defs" | tail -1)
@@ -3089,7 +3172,7 @@ latest_check_u03() {
         return
     fi
 
-    local deny unlock_time even_deny_root pam_faillock=false authselect_faillock=false
+    local deny unlock_time even_deny_root pam_faillock=false
     deny=$(grep -Ei '^[[:space:]]*deny[[:space:]]*=' "$faillock_conf" | grep -v '^[[:space:]]*#' | tail -1 | awk -F= '{print $2}' | tr -d ' ')
     unlock_time=$(grep -Ei '^[[:space:]]*unlock_time[[:space:]]*=' "$faillock_conf" | grep -v '^[[:space:]]*#' | tail -1 | awk -F= '{print $2}' | tr -d ' ')
     even_deny_root=$(grep -Ei '^[[:space:]]*even_deny_root' "$faillock_conf" | grep -v '^[[:space:]]*#')
@@ -3098,12 +3181,11 @@ latest_check_u03() {
     if [[ "$unlock_time" =~ ^[0-9]+$ ]] && [ "$unlock_time" -gt 0 ]; then pass_details="${pass_details}unlock_time=${unlock_time}, "; else fail_reasons="${fail_reasons}unlock_time not set or invalid (${unlock_time:-not set}); "; fi
     [ -n "$even_deny_root" ] && fail_reasons="${fail_reasons}even_deny_root is set; " || pass_details="${pass_details}root excluded, "
 
-    if grep -Rqs 'pam_faillock\.so' /etc/pam.d/system-auth /etc/pam.d/password-auth 2>/dev/null; then pam_faillock=true; fi
-    if command -v authselect >/dev/null 2>&1 && authselect current 2>/dev/null | grep -q 'with-faillock'; then authselect_faillock=true; fi
-    if [ "$pam_faillock" = true ] || [ "$authselect_faillock" = true ]; then
-        pass_details="${pass_details}faillock PAM/authselect enabled"
+    if pam_faillock_ok; then pam_faillock=true; fi
+    if [ "$pam_faillock" = true ]; then
+        pass_details="${pass_details}faillock enabled in system-auth and password-auth"
     else
-        fail_reasons="${fail_reasons}pam_faillock/authselect with-faillock not verified"
+        fail_reasons="${fail_reasons}pam_faillock is missing or has a weak inline deny in system-auth/password-auth"
     fi
 
     if [ -z "$fail_reasons" ]; then log_result "$check_id" "$check_name" "PASS" "[Risk: ${risk_level}] ${pass_details}"; else log_result "$check_id" "$check_name" "FAIL" "[Risk: ${risk_level}] ${fail_reasons}"; fi
@@ -3124,19 +3206,19 @@ latest_check_u12() {
             found=true
             local value
             value=$(grep -E '^[[:space:]]*TMOUT=' "$file" | tail -1 | sed 's/.*TMOUT=//' | sed 's/[;[:space:]].*//')
-            if [[ "$value" =~ ^[0-9]+$ ]] && [ "$value" -gt 0 ] && [ "$value" -le 900 ]; then
+            if [[ "$value" =~ ^[0-9]+$ ]] && [ "$value" -gt 0 ] && [ "$value" -le 600 ]; then
                 if grep -Eq '^[[:space:]]*(readonly[[:space:]]+TMOUT|declare[[:space:]]+-r[[:space:]]+TMOUT)' "$file" && grep -Eq '^[[:space:]]*export[[:space:]]+TMOUT' "$file"; then
-                    good=true; details="${file}: TMOUT=${value}, readonly/export set"; break
+                    good=true; details="${file}: TMOUT=${value}, readonly/export set"
                 else
                     issues="${issues}${file}: TMOUT=${value} but readonly/export missing; "
                 fi
             else
-                issues="${issues}${file}: TMOUT invalid or >900 (${value:-not set}); "
+                issues="${issues}${file}: TMOUT invalid or >600 (${value:-not set}); "
             fi
         fi
     done
 
-    if [ "$good" = true ]; then log_result "$check_id" "$check_name" "PASS" "[Risk: ${risk_level}] ${details}"; elif [ "$found" = true ]; then log_result "$check_id" "$check_name" "FAIL" "[Risk: ${risk_level}] ${issues}"; else log_result "$check_id" "$check_name" "FAIL" "[Risk: ${risk_level}] TMOUT is not configured in system shell profiles"; fi
+    if [ "$good" = true ] && [ -z "$issues" ]; then log_result "$check_id" "$check_name" "PASS" "[Risk: ${risk_level}] ${details}"; elif [ "$found" = true ]; then log_result "$check_id" "$check_name" "FAIL" "[Risk: ${risk_level}] ${issues}"; else log_result "$check_id" "$check_name" "FAIL" "[Risk: ${risk_level}] TMOUT is not configured in system shell profiles"; fi
 }
 
 latest_check_u37() {
@@ -3153,35 +3235,27 @@ latest_check_u37() {
         owner=$(stat -c '%U:%G' "$file" 2>/dev/null)
         mode=$(stat -c '%a' "$file" 2>/dev/null)
         [ "$owner" != "root:root" ] && issues="${issues}${file} owner=${owner}; "
-        if [ "$mode" -gt "$max_mode" ] 2>/dev/null; then issues="${issues}${file} mode=${mode} > ${max_mode}; "; fi
+        if mode_exceeds "$file" "$max_mode"; then issues="${issues}${file} mode=${mode} > ${max_mode}; "; fi
     }
 
     check_cron_file /etc/crontab 640
     check_cron_file /etc/cron.allow 640
     check_cron_file /etc/cron.deny 640
+    check_cron_file /etc/at.allow 640
+    check_cron_file /etc/at.deny 640
     for file in /etc/cron.d/* /var/spool/cron/*; do [ -e "$file" ] && check_cron_file "$file" 640; done
-    if [ -e /usr/bin/crontab ]; then
+    # 명령어는 일반 사용자 실행 권한과 SUID가 없어야 한다 (750 이하)
+    for file in /usr/bin/crontab /usr/bin/at; do
+        [ -f "$file" ] || continue
         checked=$((checked + 1))
-        local owner mode
-        owner=$(stat -c '%U:%G' /usr/bin/crontab 2>/dev/null)
-        mode=$(stat -c '%a' /usr/bin/crontab 2>/dev/null)
-        [ "$owner" != "root:root" ] && issues="${issues}/usr/bin/crontab owner=${owner}; "
-        if [ $((8#$mode & 2)) -ne 0 ]; then issues="${issues}/usr/bin/crontab is world-writable (mode=${mode}); "; fi
-    fi
+        [ "$(stat -c '%U:%G' "$file")" != "root:root" ] && issues="${issues}${file} owner=$(stat -c '%U:%G' "$file"); "
+        [ -n "$(find "$file" -perm /7027)" ] && issues="${issues}${file} mode=$(stat -c '%a' "$file") > 750; "
+    done
 
     if [ "$checked" -eq 0 ]; then log_result "$check_id" "$check_name" "N/A" "[Risk: ${risk_level}] cron configuration files were not found"; elif [ -z "$issues" ]; then log_result "$check_id" "$check_name" "PASS" "[Risk: ${risk_level}] ${checked} cron files/binaries have acceptable owner and permissions"; else log_result "$check_id" "$check_name" "FAIL" "[Risk: ${risk_level}] ${issues}"; fi
 }
 
-latest_check_u58() {
-    local check_id="U-58"
-    local check_name="불필요한 SNMP 서비스 구동 점검"
-    local risk_level="MEDIUM"
-    if { command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet snmpd 2>/dev/null; } || pgrep -x snmpd >/dev/null 2>&1; then
-        log_result "$check_id" "$check_name" "FAIL" "[Risk: ${risk_level}] SNMP service is running; disable it if not explicitly required"
-    else
-        log_result "$check_id" "$check_name" "PASS" "[Risk: ${risk_level}] SNMP service is not active"
-    fi
-}
+latest_check_u58() { check_services_off "U-58" "불필요한 SNMP 서비스 구동 점검" "MEDIUM" snmpd; }
 
 latest_check_u60() {
     local check_id="U-60"
@@ -3237,19 +3311,19 @@ latest_check_u17() {
     local check_id="U-17"
     local check_name="시스템 시작 스크립트 권한 설정"
     local risk_level="HIGH"
-    local dirs=(/etc/rc.d/init.d /etc/init.d)
+    local dirs=(/etc/rc.d/init.d /etc/systemd/system)
     local found=false bad=""
 
     for dir in "${dirs[@]}"; do
         [ -d "$dir" ] || continue
         found=true
         local issues
-        issues=$(find "$dir" -xdev \( ! -user root -o -perm /022 \) -print 2>/dev/null | head -20)
+        issues=$(find "$dir" -xdev -type f \( ! -user root -o -perm /022 \) -print 2>/dev/null | head -20 | tr '\n' ' ')
         [ -n "$issues" ] && bad="${bad}${issues} "
     done
 
     if [ "$found" = false ]; then
-        log_result "$check_id" "$check_name" "N/A" "[Risk: ${risk_level}] Legacy init script directories not found"
+        log_result "$check_id" "$check_name" "N/A" "[Risk: ${risk_level}] Startup script directories not found"
     elif [ -z "$bad" ]; then
         log_result "$check_id" "$check_name" "PASS" "[Risk: ${risk_level}] Startup script ownership and permissions are acceptable"
     else
@@ -3280,28 +3354,18 @@ latest_check_u51() {
     fi
 }
 
-latest_check_u52() {
-    local check_id="U-52"
-    local check_name="Telnet 서비스 비활성화"
-    local risk_level="MEDIUM"
-
-    if systemctl is-active --quiet telnet.socket 2>/dev/null || systemctl is-active --quiet telnet 2>/dev/null || pgrep -x in.telnetd >/dev/null 2>&1; then
-        log_result "$check_id" "$check_name" "FAIL" "[Risk: ${risk_level}] Telnet service appears active"
-    else
-        log_result "$check_id" "$check_name" "PASS" "[Risk: ${risk_level}] Telnet service is not active"
-    fi
-}
+latest_check_u52() { check_services_off "U-52" "Telnet 서비스 비활성화" "MEDIUM" telnet; }
 
 latest_check_u53() {
     local check_id="U-53"
     local check_name="FTP 서비스 정보 노출 제한"
     local risk_level="LOW"
 
-    if ! systemctl is-active --quiet vsftpd 2>/dev/null && ! systemctl is-active --quiet proftpd 2>/dev/null && ! pgrep -E 'vsftpd|proftpd|pure-ftpd' >/dev/null 2>&1; then
+    if ! systemctl is-active --quiet vsftpd 2>/dev/null && ! systemctl is-active --quiet proftpd 2>/dev/null && ! pgrep -x 'vsftpd|proftpd|pure-ftpd' >/dev/null 2>&1; then
         log_result "$check_id" "$check_name" "N/A" "[Risk: ${risk_level}] FTP service is not running"
         return
     fi
-    if grep -RiqE 'ftpd_banner|ServerIdent[[:space:]]+off|DisplayLogin' /etc/vsftpd* /etc/proftpd* 2>/dev/null; then
+    if grep -RiqE '^[[:space:]]*(ftpd_banner[[:space:]]*=|ServerIdent[[:space:]]+off|DisplayLogin)' /etc/vsftpd* /etc/proftpd* 2>/dev/null; then
         log_result "$check_id" "$check_name" "PASS" "[Risk: ${risk_level}] FTP banner/information exposure control setting found"
     else
         log_result "$check_id" "$check_name" "FAIL" "[Risk: ${risk_level}] FTP information exposure control setting not verified"
@@ -3313,11 +3377,11 @@ latest_check_u56() {
     local check_name="FTP 서비스 접근 제어 설정"
     local risk_level="LOW"
 
-    if ! systemctl is-active --quiet vsftpd 2>/dev/null && ! systemctl is-active --quiet proftpd 2>/dev/null && ! pgrep -E 'vsftpd|proftpd|pure-ftpd' >/dev/null 2>&1; then
+    if ! systemctl is-active --quiet vsftpd 2>/dev/null && ! systemctl is-active --quiet proftpd 2>/dev/null && ! pgrep -x 'vsftpd|proftpd|pure-ftpd' >/dev/null 2>&1; then
         log_result "$check_id" "$check_name" "N/A" "[Risk: ${risk_level}] FTP service is not running"
         return
     fi
-    if grep -RiqE 'tcp_wrappers=YES|userlist_enable=YES|<Limit|Allow(User|Group)|Deny(User|Group)' /etc/vsftpd* /etc/proftpd* 2>/dev/null; then
+    if grep -RiqE '^[[:space:]]*(tcp_wrappers=YES|userlist_enable=YES|<Limit|Allow(User|Group)|Deny(User|Group))' /etc/vsftpd* /etc/proftpd* 2>/dev/null; then
         log_result "$check_id" "$check_name" "PASS" "[Risk: ${risk_level}] FTP access-control setting found"
     else
         log_result "$check_id" "$check_name" "FAIL" "[Risk: ${risk_level}] FTP access-control setting not verified"
@@ -3467,7 +3531,8 @@ latest_check_u67() {
     local owner mode bad
     owner=$(stat -c '%U:%G' "$dir" 2>/dev/null)
     mode=$(stat -c '%a' "$dir" 2>/dev/null)
-    bad=$(find "$dir" -maxdepth 1 \( -perm /002 -o ! -user root \) -print 2>/dev/null | head -20)
+    # wtmp/btmp/lastlog은 systemd-tmpfiles와 logrotate가 그룹 쓰기 권한으로 유지하므로 others 쓰기만 확인
+    bad=$(find "$dir" -maxdepth 1 -type f \( ! -user root -o -perm /002 -o \( -perm /133 ! -name 'wtmp*' ! -name 'btmp*' ! -name 'lastlog*' \) \) -print 2>/dev/null | head -20 | tr '\n' ' ')
     if [ "$owner" = "root:root" ] && [ -z "$bad" ]; then
         log_result "$check_id" "$check_name" "PASS" "[Risk: ${risk_level}] ${dir} owner=${owner}, mode=${mode}, no unsafe top-level log entries found"
     else
@@ -3487,19 +3552,28 @@ latest_check_u01() {
         return
     }
 
-    local permit_root
-    permit_root=$(grep -i '^[[:space:]]*PermitRootLogin' "$sshd_config" \
-        | grep -v '^[[:space:]]*#' | tail -1 | awk '{print tolower($2)}')
+    # sshd는 먼저 읽은 값을 사용하며, Include가 있으면 sshd_config.d를 먼저 읽는다.
+    local files=("$sshd_config") permit_root match_override
+    if grep -Eiq '^[[:space:]]*Include[[:space:]].*sshd_config\.d' "$sshd_config"; then
+        mapfile -t files < <(find /etc/ssh/sshd_config.d -maxdepth 1 -name '*.conf' 2>/dev/null | sort)
+        files+=("$sshd_config")
+    fi
 
+    permit_root=$(sshd -T 2>/dev/null | awk '$1 == "permitrootlogin" {print $2}')
     if [ -z "$permit_root" ]; then
-        log_result "$check_id" "$check_name" "FAIL" \
-            "[Risk: ${risk_level}] PermitRootLogin is not set or commented out"
-    elif [ "$permit_root" = "no" ]; then
+        permit_root=$(awk 'FNR == 1 {m=0} tolower($1) == "match" {m=1} !m && tolower($1) == "permitrootlogin" {print tolower($2); exit}' "${files[@]}" 2>/dev/null)
+    fi
+    match_override=$(awk 'FNR == 1 {m=0} tolower($1) == "match" {m=1} m && tolower($1) == "permitrootlogin" && tolower($2) != "no" {print FILENAME; exit}' "${files[@]}" 2>/dev/null)
+
+    if [ "$permit_root" = "no" ] && [ -z "$match_override" ]; then
         log_result "$check_id" "$check_name" "PASS" \
-            "[Risk: ${risk_level}] PermitRootLogin is set to no"
+            "[Risk: ${risk_level}] Effective PermitRootLogin is no"
+    elif [ -n "$match_override" ]; then
+        log_result "$check_id" "$check_name" "FAIL" \
+            "[Risk: ${risk_level}] A Match block in ${match_override} allows root login"
     else
         log_result "$check_id" "$check_name" "FAIL" \
-            "[Risk: ${risk_level}] PermitRootLogin is set to ${permit_root} (should be no)"
+            "[Risk: ${risk_level}] Effective PermitRootLogin is ${permit_root:-not set} (should be no)"
     fi
 }
 # latest_check_u02 is implemented directly above.
@@ -3532,8 +3606,7 @@ latest_check_u05() {
     local risk_level="HIGH"
 
     local uid_zero_accounts
-    # shellcheck disable=SC2276
-    uid_zero_accounts=$(awk -F: ‘$3==0 && $1!="root" {print $1}’ /etc/passwd)
+    uid_zero_accounts=$(awk -F: '$3==0 && $1!="root" {print $1}' /etc/passwd | tr '\n' ' ')
 
     if [ -z "$uid_zero_accounts" ]; then
         log_result "$check_id" "$check_name" "PASS" "[Risk: ${risk_level}] No non-root accounts with UID 0"
@@ -3553,19 +3626,10 @@ latest_check_u06() {
         return
     fi
 
-    local wheel_config
-    wheel_config=$(grep "pam_wheel" "$pam_su" | grep -v "^[[:space:]]*#")
-
-    if [ -n "$wheel_config" ]; then
-        local wheel_required
-        wheel_required=$(echo "$wheel_config" | grep "use_uid")
-        if [ -n "$wheel_required" ]; then
-            log_result "$check_id" "$check_name" "PASS" "[Risk: ${risk_level}] su command is restricted to wheel group"
-        else
-            log_result "$check_id" "$check_name" "PASS" "[Risk: ${risk_level}] pam_wheel is configured"
-        fi
+    if pam_wheel_ok; then
+        log_result "$check_id" "$check_name" "PASS" "[Risk: ${risk_level}] su command is restricted to wheel group"
     else
-        log_result "$check_id" "$check_name" "FAIL" "[Risk: ${risk_level}] su command is not restricted (pam_wheel not configured)"
+        log_result "$check_id" "$check_name" "FAIL" "[Risk: ${risk_level}] su command is not restricted (no required pam_wheel.so line)"
     fi
 }
 latest_check_u07() {
@@ -3599,15 +3663,14 @@ latest_check_u08() {
     local check_name="관리자 그룹에 최소한의 계정 포함"
     local risk_level="MEDIUM"
 
-    local wheel_members
+    local root_members wheel_members
+    root_members=$(getent group root 2>/dev/null | cut -d: -f4 | tr ',' '\n' | grep -vx 'root' | tr '\n' ' ')
     wheel_members=$(getent group wheel 2>/dev/null | cut -d: -f4)
 
-    if [ -z "$wheel_members" ]; then
-        log_result "$check_id" "$check_name" "PASS" "[Risk: ${risk_level}] No users in wheel group"
+    if [ -n "${root_members// /}" ]; then
+        log_result "$check_id" "$check_name" "FAIL" "[Risk: ${risk_level}] Non-root members in root group: ${root_members}"
     else
-        local member_count
-        member_count=$(echo "$wheel_members" | tr ‘,’ ‘\n’ | wc -l)
-        log_result "$check_id" "$check_name" "PASS" "[Risk: ${risk_level}] Wheel group members (${member_count}): ${wheel_members} (verify if necessary)"
+        log_result "$check_id" "$check_name" "PASS" "[Risk: ${risk_level}] No extra members in root group; wheel group members: ${wheel_members:-none} (verify if necessary)"
     fi
 }
 latest_check_u09() {
@@ -3635,7 +3698,7 @@ latest_check_u10() {
     local risk_level="MEDIUM"
 
     local duplicate_uids
-    duplicate_uids=$(awk -F: ‘{print $3}’ /etc/passwd | sort | uniq -d)
+    duplicate_uids=$(awk -F: '{print $3}' /etc/passwd | sort | uniq -d)
 
     if [ -z "$duplicate_uids" ]; then
         log_result "$check_id" "$check_name" "PASS" "[Risk: ${risk_level}] No duplicate UIDs found"
@@ -3643,7 +3706,7 @@ latest_check_u10() {
         local dup_details=""
         for uid in $duplicate_uids; do
             local users
-            users=$(awk -F: -v uid="$uid" ‘$3==uid {print $1}’ /etc/passwd | tr ‘\n’ ‘,’ | sed ‘s/,$//’)
+            users=$(awk -F: -v uid="$uid" '$3==uid {print $1}' /etc/passwd | tr '\n' ',' | sed 's/,$//')
             dup_details="${dup_details}UID ${uid}(${users}), "
         done
         log_result "$check_id" "$check_name" "FAIL" "[Risk: ${risk_level}] Duplicate UIDs found: ${dup_details}"
@@ -3662,6 +3725,12 @@ latest_check_u11() {
     local invalid_shell_users=""
 
     while IFS=: read -r username _ uid _ _ _ shell; do
+        # 로그인 쉘이 아닌 기본 시스템 명령을 쓰는 계정
+        case "$username" in sync|shutdown|halt) continue ;; esac
+        if [[ " ${NOLOGIN_ACCOUNTS[*]} " == *" ${username} "* ]] && ! is_nologin_shell "$shell"; then
+            invalid_shell_users="${invalid_shell_users}${username}(${shell}), "
+            continue
+        fi
         if [[ "$shell" != "/sbin/nologin" && "$shell" != "/bin/false" && "$shell" != "/usr/sbin/nologin" ]]; then
             if [ -n "$valid_shells" ]; then
                 if ! echo "$valid_shells" | grep -q "^${shell}$"; then
@@ -3695,21 +3764,9 @@ latest_check_u14() {
     fi
 
     # root PATH에 위험 경로(. 또는 빈 항목) 포함 여부
-    local raw_path=""
-    for f in /root/.bash_profile /root/.bashrc /root/.profile /etc/profile; do
-        [ -f "$f" ] || continue
-        raw_path=$(grep -h '^[[:space:]]*\(export \)\?PATH=' "$f" 2>/dev/null \
-            | grep -v '^[[:space:]]*#' | tail -1 | sed 's/.*PATH=//' | tr -d '"'"'")
-        [ -n "$raw_path" ] && break
-    done
-    if [ -n "$raw_path" ]; then
-        IFS=':' read -ra path_entries <<< "$raw_path"
-        for entry in "${path_entries[@]}"; do
-            if [ "$entry" = "." ] || [ -z "$entry" ]; then
-                issues="${issues}root PATH contains unsafe entry '${entry:-empty}'; "
-            fi
-        done
-    fi
+    local unsafe_files
+    unsafe_files=$(grep -lEs "$UNSAFE_PATH_REGEX" /etc/profile /root/.bash_profile /root/.bashrc /root/.profile | tr '\n' ' ')
+    [ -n "$unsafe_files" ] && issues="${issues}root PATH contains '.' or an empty entry in: ${unsafe_files}; "
 
     if [ -z "$issues" ]; then
         log_result "$check_id" "$check_name" "PASS" \
@@ -3763,7 +3820,7 @@ latest_check_u16() {
         fail_reasons="${fail_reasons}owner is ${owner} (should be root), "
     fi
 
-    if [ "$perm" -gt 644 ]; then
+    if mode_exceeds "$passwd_file" 644; then
         fail_reasons="${fail_reasons}permission is ${perm} (should be 644 or less)"
     fi
 
@@ -3796,7 +3853,7 @@ latest_check_u18() {
         fail_reasons="${fail_reasons}owner is ${owner} (should be root), "
     fi
 
-    if [ "$perm" -gt 400 ]; then
+    if mode_exceeds "$shadow_file" 400; then
         fail_reasons="${fail_reasons}permission is ${perm} (should be 400 or less)"
     fi
 
@@ -3829,8 +3886,8 @@ latest_check_u19() {
         fail_reasons="${fail_reasons}owner is ${owner} (should be root), "
     fi
 
-    if [ "$perm" -gt 600 ]; then
-        fail_reasons="${fail_reasons}permission is ${perm} (should be 600 or less)"
+    if mode_exceeds "$hosts_file" 644; then
+        fail_reasons="${fail_reasons}permission is ${perm} (should be 644 or less)"
     fi
 
     if [ -z "$fail_reasons" ]; then
@@ -3865,7 +3922,7 @@ latest_check_u20() {
         fail_reasons="${fail_reasons}owner is ${owner} (should be root), "
     fi
 
-    if [ "$perm" -ne 600 ]; then
+    if mode_exceeds "$inetd_file" 600; then
         fail_reasons="${fail_reasons}permission is ${perm} (should be 600)"
     fi
 
@@ -3903,7 +3960,7 @@ latest_check_u21() {
         fail_reasons="${fail_reasons}owner is ${owner} (should be root, bin, or sys), "
     fi
 
-    if [ "$perm" -gt 640 ]; then
+    if mode_exceeds "$syslog_file" 640; then
         fail_reasons="${fail_reasons}permission is ${perm} (should be 640 or less)"
     fi
 
@@ -3936,7 +3993,7 @@ latest_check_u22() {
         fail_reasons="${fail_reasons}owner is ${owner} (should be root, bin, or sys), "
     fi
 
-    if [ "$perm" -gt 644 ]; then
+    if mode_exceeds "$services_file" 644; then
         fail_reasons="${fail_reasons}permission is ${perm} (should be 644 or less)"
     fi
 
@@ -4137,7 +4194,7 @@ latest_check_u29() {
     owner=$(stat -c %U "$hosts_lpd")
     perm=$(stat -c %a "$hosts_lpd")
     [ "$owner" != "root" ] && fail_reasons="${fail_reasons}owner is ${owner} (should be root), "
-    [ "$perm" -gt 600 ] && fail_reasons="${fail_reasons}permission is ${perm} (should be 600 or less)"
+    mode_exceeds "$hosts_lpd" 600 && fail_reasons="${fail_reasons}permission is ${perm} (should be 600 or less)"
     if [ -z "$fail_reasons" ]; then
         log_result "$check_id" "$check_name" "PASS" "[Risk: ${risk_level}] Owner: ${owner}, Permission: ${perm}"
     else
@@ -4148,28 +4205,27 @@ latest_check_u30() {
     local check_id="U-30"
     local check_name="UMASK 설정 관리"
     local risk_level="MEDIUM"
-    local config_files=("/etc/profile" "/etc/bashrc" "/etc/bash.bashrc" "/etc/login.defs")
-    while IFS= read -r f; do config_files+=("$f"); done \
-        < <(find /etc/profile.d -maxdepth 1 -name '*.sh' 2>/dev/null | sort)
-    local umask_set=false umask_value=""
-    for config in "${config_files[@]}"; do
-        [ -f "$config" ] || continue
-        local umask_line
-        umask_line=$(grep "^[[:space:]]*umask" "$config" 2>/dev/null | grep -v "^[[:space:]]*#" | tail -1)
-        if [ -n "$umask_line" ]; then
-            umask_set=true
-            umask_value=$(echo "$umask_line" | awk '{print $2}')
-            break
-        fi
+    local file value found=false weak=""
+
+    # 파일별 umask 값을 모두 확인 (Rocky 8은 조건문에 따라 002와 022가 함께 있다)
+    for file in /etc/profile /etc/bashrc /etc/bash.bashrc /etc/profile.d/*.sh; do
+        [ -f "$file" ] || continue
+        while IFS= read -r value; do
+            found=true
+            [ $((8#$value & 8#022)) -eq $((8#022)) ] || weak="${weak}${file}(${value}) "
+        done < <(sed -nE 's/^[[:space:]]*umask[[:space:]]+([0-7]+)([[:space:];].*)?$/\1/p' "$file")
     done
-    if [ "$umask_set" = true ]; then
-        if [[ "$umask_value" == "022" || "$umask_value" == "027" ]]; then
-            log_result "$check_id" "$check_name" "PASS" "[Risk: ${risk_level}] UMASK is set to ${umask_value}"
-        else
-            log_result "$check_id" "$check_name" "FAIL" "[Risk: ${risk_level}] UMASK is ${umask_value} (should be 022 or 027)"
-        fi
+    value=$(awk '$1 == "UMASK" {print $2}' /etc/login.defs 2>/dev/null | tail -1)
+    if ! [[ "$value" =~ ^[0-7]+$ ]] || [ $((8#$value & 8#022)) -ne $((8#022)) ]; then
+        weak="${weak}/etc/login.defs(${value:-not set}) "
+    fi
+
+    if [ -n "$weak" ]; then
+        log_result "$check_id" "$check_name" "FAIL" "[Risk: ${risk_level}] UMASK is weaker than 022: ${weak}"
+    elif [ "$found" = false ]; then
+        log_result "$check_id" "$check_name" "FAIL" "[Risk: ${risk_level}] UMASK is not configured in shell profiles"
     else
-        log_result "$check_id" "$check_name" "FAIL" "[Risk: ${risk_level}] UMASK is not configured"
+        log_result "$check_id" "$check_name" "PASS" "[Risk: ${risk_level}] UMASK is 022 or stricter"
     fi
 }
 latest_check_u31() {
@@ -4178,16 +4234,21 @@ latest_check_u31() {
     local risk_level="MEDIUM"
     local vulnerable_dirs="" count=0
     while IFS=: read -r username _ uid _ _ homedir _; do
-        [ "$uid" -ge 1000 ] && [ -d "$homedir" ] || continue
+        [ "$uid" -ge 1000 ] && [ "$homedir" != "/" ] && [ -d "$homedir" ] || continue
         local owner perm
         owner=$(stat -c %U "$homedir" 2>/dev/null)
         perm=$(stat -c %a "$homedir" 2>/dev/null)
+        # SFTP ChrootDirectory는 root 소유여야 동작하므로 다른 쓰기 권한이 없으면 제외
+        if [ "$owner" = "root" ] && [ -z "$(find "$homedir" -maxdepth 0 -perm /022)" ] &&
+            sshd -T -C "user=$username,host=localhost,addr=127.0.0.1" 2>/dev/null | grep -Eq '^chrootdirectory /|^chrootdirectory %'; then
+            continue
+        fi
         if [ "$owner" != "$username" ]; then
             vulnerable_dirs="${vulnerable_dirs}${homedir}(owner:${owner}), "
             ((count++)); continue
         fi
         local last_digit=${perm: -1}
-        if [ "$last_digit" -gt 0 ]; then
+        if [ $((last_digit & 2)) -ne 0 ]; then
             vulnerable_dirs="${vulnerable_dirs}${homedir}(perm:${perm}), "
             ((count++))
         fi
@@ -4243,254 +4304,72 @@ latest_check_u33() {
             "[Risk: ${risk_level}] ${issues}"
     fi
 }
-latest_check_u34() {
-    local check_id="U-34"
-    local check_name="Finger 서비스 비활성화"
-    local risk_level="HIGH"
-
-    local finger_status=""
-
-    if command -v systemctl &>/dev/null; then
-        finger_status=$(systemctl is-enabled finger 2>/dev/null)
-    fi
-
-    if [ -z "$finger_status" ] || [ "$finger_status" == "disabled" ] || [[ "$finger_status" == *"not-found"* ]]; then
-        log_result "$check_id" "$check_name" "PASS" "[Risk: ${risk_level}] Finger service is disabled or not installed"
-    else
-        log_result "$check_id" "$check_name" "FAIL" "[Risk: ${risk_level}] Finger service is ${finger_status}"
-    fi
-}
+latest_check_u34() { check_services_off "U-34" "Finger 서비스 비활성화" "HIGH" finger; }
 latest_check_u35() {
     local check_id="U-35"
     local check_name="공유 서비스에 대한 익명 접근 제한 설정"
     local risk_level="HIGH"
+    local vsftpd_conf="/etc/vsftpd/vsftpd.conf" anon issues=""
 
-    local vsftpd_conf="/etc/vsftpd/vsftpd.conf"
-
-    if [ ! -f "$vsftpd_conf" ]; then
-        log_result "$check_id" "$check_name" "PASS" "[Risk: ${risk_level}] FTP service is not installed"
-        return
+    if [ -f "$vsftpd_conf" ]; then
+        # 설정이 없으면 vsftpd 기본값은 YES
+        anon=$(grep -Ei '^[[:space:]]*anonymous_enable[[:space:]]*=' "$vsftpd_conf" | tail -1 | cut -d= -f2 | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
+        [ "$anon" = "no" ] || issues="${issues}vsftpd anonymous_enable=${anon:-not set (default YES)}; "
     fi
+    grep -Eiqs "$SAMBA_GUEST_REGEX" /etc/samba/smb.conf && issues="${issues}Samba guest access is allowed; "
+    nfs_exports | grep -Eq "$NFS_ANON_REGEX" && issues="${issues}NFS exports use anonuid/anongid; "
 
-    local anon_enabled
-    anon_enabled=$(grep -i "^[[:space:]]*anonymous_enable" "$vsftpd_conf" | grep -v "^[[:space:]]*#" | tail -1 | awk -F= '{print tolower($2)}' | tr -d ' ')
-
-    if [ -z "$anon_enabled" ] || [ "$anon_enabled" == "no" ]; then
-        log_result "$check_id" "$check_name" "PASS" "[Risk: ${risk_level}] Anonymous FTP is disabled"
+    if [ -z "$issues" ]; then
+        log_result "$check_id" "$check_name" "PASS" "[Risk: ${risk_level}] Anonymous access to FTP/Samba/NFS was not found"
     else
-        log_result "$check_id" "$check_name" "FAIL" "[Risk: ${risk_level}] Anonymous FTP is enabled (anonymous_enable=${anon_enabled})"
+        log_result "$check_id" "$check_name" "FAIL" "[Risk: ${risk_level}] ${issues}"
     fi
 }
-latest_check_u36() {
-    local check_id="U-36"
-    local check_name="r 계열 서비스 비활성화"
-    local risk_level="HIGH"
-
-    local r_services=("rlogin" "rsh" "rexec")
-    local enabled_services=""
-
-    for service in "${r_services[@]}"; do
-        if command -v systemctl &>/dev/null; then
-            local status
-            status=$(systemctl is-enabled "$service" 2>/dev/null)
-            if [ "$status" == "enabled" ]; then
-                enabled_services="${enabled_services}${service}, "
-            fi
-        fi
-    done
-
-    if [ -z "$enabled_services" ]; then
-        log_result "$check_id" "$check_name" "PASS" "[Risk: ${risk_level}] All r-command services are disabled"
-    else
-        log_result "$check_id" "$check_name" "FAIL" "[Risk: ${risk_level}] Enabled services: ${enabled_services}"
-    fi
-}
+latest_check_u36() { check_services_off "U-36" "r 계열 서비스 비활성화" "HIGH" rlogin rsh rexec; }
 # latest_check_u37 is implemented directly above.
-latest_check_u38() {
-    local check_id="U-38"
-    local check_name="DoS 공격에 취약한 서비스 비활성화"
-    local risk_level="HIGH"
-
-    local vulnerable_services=("echo" "discard" "daytime" "chargen")
-    local enabled_services=""
-
-    for service in "${vulnerable_services[@]}"; do
-        if command -v systemctl &>/dev/null; then
-            local status
-            status=$(systemctl is-enabled "$service" 2>/dev/null)
-            if [ "$status" == "enabled" ]; then
-                enabled_services="${enabled_services}${service}, "
-            fi
-        fi
-    done
-
-    if [ -d "/etc/xinetd.d" ]; then
-        for service in "${vulnerable_services[@]}"; do
-            if [ -f "/etc/xinetd.d/$service" ]; then
-                local disabled
-                disabled=$(grep "disable.*=.*yes" "/etc/xinetd.d/$service" 2>/dev/null)
-                if [ -z "$disabled" ]; then
-                    enabled_services="${enabled_services}xinetd:${service}, "
-                fi
-            fi
-        done
-    fi
-
-    if [ -z "$enabled_services" ]; then
-        log_result "$check_id" "$check_name" "PASS" "[Risk: ${risk_level}] No vulnerable services enabled"
-    else
-        log_result "$check_id" "$check_name" "FAIL" "[Risk: ${risk_level}] Enabled services: ${enabled_services}"
-    fi
-}
-latest_check_u39() {
-    local check_id="U-39"
-    local check_name="불필요한 NFS 서비스 비활성화"
-    local risk_level="HIGH"
-
-    local nfs_status=""
-
-    if command -v systemctl &>/dev/null; then
-        nfs_status=$(systemctl is-enabled nfs-server 2>/dev/null)
-    fi
-
-    if [ -z "$nfs_status" ] || [ "$nfs_status" == "disabled" ] || [[ "$nfs_status" == *"not-found"* ]]; then
-        log_result "$check_id" "$check_name" "PASS" "[Risk: ${risk_level}] NFS service is disabled or not installed"
-    else
-        local nfs_exports
-        nfs_exports=$(grep -v "^#" /etc/exports 2>/dev/null | grep -v "^$")
-        if [ -n "$nfs_exports" ]; then
-            log_result "$check_id" "$check_name" "FAIL" "[Risk: ${risk_level}] NFS service is ${nfs_status} and in use"
-        else
-            log_result "$check_id" "$check_name" "FAIL" "[Risk: ${risk_level}] NFS service is ${nfs_status} but not configured"
-        fi
-    fi
-}
+latest_check_u38() { check_services_off "U-38" "DoS 공격에 취약한 서비스 비활성화" "HIGH" "${DOS_SERVICES[@]}"; }
+latest_check_u39() { check_services_off "U-39" "불필요한 NFS 서비스 비활성화" "HIGH" nfs-server; }
 latest_check_u40() {
     local check_id="U-40"
     local check_name="NFS 접근 통제"
     local risk_level="HIGH"
+    local active_exports file issues=""
 
-    local exports_file="/etc/exports"
-
-    if [ ! -f "$exports_file" ]; then
-        log_result "$check_id" "$check_name" "N/A" "[Risk: ${risk_level}] /etc/exports file does not exist"
-        return
-    fi
-
-    local active_exports
-    active_exports=$(grep -v "^#" "$exports_file" | grep -v "^$")
-
+    active_exports=$(nfs_exports)
     if [ -z "$active_exports" ]; then
-        log_result "$check_id" "$check_name" "PASS" "[Risk: ${risk_level}] No NFS exports configured"
+        if [ -f /etc/exports ]; then
+            log_result "$check_id" "$check_name" "PASS" "[Risk: ${risk_level}] No NFS exports configured"
+        else
+            log_result "$check_id" "$check_name" "N/A" "[Risk: ${risk_level}] /etc/exports file does not exist"
+        fi
         return
     fi
 
-    local insecure_exports
-    insecure_exports=$(echo "$active_exports" | grep -E '\*|0\.0\.0\.0|everyone')
+    for file in /etc/exports /etc/exports.d/*.exports; do
+        [ -f "$file" ] && [ -n "$(find "$file" -maxdepth 0 \( ! -user root -o -perm /133 \))" ] || continue
+        issues="${issues}${file} owner/mode $(stat -c '%U %a' "$file") (should be root 644 or less); "
+    done
+    echo "$active_exports" | grep -Eq "$NFS_OPEN_REGEX" && issues="${issues}everyone access allowed; "
 
-    if [ -z "$insecure_exports" ]; then
+    if [ -z "$issues" ]; then
         log_result "$check_id" "$check_name" "PASS" "[Risk: ${risk_level}] NFS exports have proper access control"
     else
-        log_result "$check_id" "$check_name" "FAIL" "[Risk: ${risk_level}] Insecure NFS exports found: everyone access allowed"
+        log_result "$check_id" "$check_name" "FAIL" "[Risk: ${risk_level}] ${issues}"
     fi
 }
-latest_check_u41() {
-    local check_id="U-41"
-    local check_name="불필요한 automountd 제거"
-    local risk_level="HIGH"
-
-    local autofs_status=""
-
-    if command -v systemctl &>/dev/null; then
-        autofs_status=$(systemctl is-enabled autofs 2>/dev/null)
-    fi
-
-    if [ -z "$autofs_status" ] || [ "$autofs_status" == "disabled" ] || [[ "$autofs_status" == *"not-found"* ]]; then
-        log_result "$check_id" "$check_name" "PASS" "[Risk: ${risk_level}] Autofs service is disabled or not installed"
-    else
-        log_result "$check_id" "$check_name" "FAIL" "[Risk: ${risk_level}] Autofs service is ${autofs_status}"
-    fi
-}
-latest_check_u42() {
-    local check_id="U-42"
-    local check_name="불필요한 RPC 서비스 비활성화"
-    local risk_level="HIGH"
-
-    local rpcbind_status=""
-
-    if command -v systemctl &>/dev/null; then
-        rpcbind_status=$(systemctl is-active rpcbind 2>/dev/null)
-    fi
-
-    if [ "$rpcbind_status" == "active" ]; then
-        if command -v rpcinfo &>/dev/null; then
-            local rpc_services
-            rpc_services=$(rpcinfo -p 2>/dev/null | wc -l)
-            if [ "$rpc_services" -gt 0 ]; then
-                log_result "$check_id" "$check_name" "FAIL" "[Risk: ${risk_level}] RPC services are running (${rpc_services} services found)"
-            else
-                log_result "$check_id" "$check_name" "PASS" "[Risk: ${risk_level}] No RPC services registered"
-            fi
-        else
-            log_result "$check_id" "$check_name" "FAIL" "[Risk: ${risk_level}] rpcbind is active"
-        fi
-    else
-        log_result "$check_id" "$check_name" "PASS" "[Risk: ${risk_level}] RPC service is not active"
-    fi
-}
-latest_check_u43() {
-    local check_id="U-43"
-    local check_name="NIS, NIS+ 점검"
-    local risk_level="HIGH"
-
-    local nis_services=("ypserv" "ypbind")
-    local enabled_services=""
-
-    for service in "${nis_services[@]}"; do
-        if command -v systemctl &>/dev/null; then
-            local status
-            status=$(systemctl is-enabled "$service" 2>/dev/null)
-            if [ "$status" == "enabled" ]; then
-                enabled_services="${enabled_services}${service}, "
-            fi
-        fi
-    done
-
-    if [ -z "$enabled_services" ]; then
-        log_result "$check_id" "$check_name" "PASS" "[Risk: ${risk_level}] NIS services are disabled or not installed"
-    else
-        log_result "$check_id" "$check_name" "FAIL" "[Risk: ${risk_level}] Enabled services: ${enabled_services}"
-    fi
-}
-latest_check_u44() {
-    local check_id="U-44"
-    local check_name="tftp, talk 서비스 비활성화"
-    local risk_level="HIGH"
-
-    local services=("tftp" "talk" "ntalk")
-    local enabled_services=""
-
-    for service in "${services[@]}"; do
-        if command -v systemctl &>/dev/null; then
-            local status
-            status=$(systemctl is-enabled "$service" 2>/dev/null)
-            if [ "$status" == "enabled" ]; then
-                enabled_services="${enabled_services}${service}, "
-            fi
-        fi
-    done
-
-    if [ -z "$enabled_services" ]; then
-        log_result "$check_id" "$check_name" "PASS" "[Risk: ${risk_level}] TFTP and Talk services are disabled"
-    else
-        log_result "$check_id" "$check_name" "FAIL" "[Risk: ${risk_level}] Enabled services: ${enabled_services}"
-    fi
-}
+latest_check_u41() { check_services_off "U-41" "불필요한 automountd 제거" "HIGH" autofs; }
+latest_check_u42() { check_services_off "U-42" "불필요한 RPC 서비스 비활성화" "HIGH" rpcbind; }
+latest_check_u43() { check_services_off "U-43" "NIS, NIS+ 점검" "HIGH" ypserv ypbind ypxfrd; }
+latest_check_u44() { check_services_off "U-44" "tftp, talk 서비스 비활성화" "HIGH" tftp talk ntalk; }
 latest_check_u45() {
     local check_id="U-45"
     local check_name="메일 서비스 버전 점검"
     local risk_level="HIGH"
 
+    if command -v postconf &>/dev/null; then
+        log_result "$check_id" "$check_name" "PASS" "[Risk: ${risk_level}] Postfix version: $(postconf -h mail_version 2>/dev/null) (manual verification required)"
+        return
+    fi
     if ! command -v sendmail &>/dev/null; then
         log_result "$check_id" "$check_name" "PASS" "[Risk: ${risk_level}] Sendmail is not installed"
         return
@@ -4509,38 +4388,24 @@ latest_check_u46() {
     local check_id="U-46"
     local check_name="일반 사용자의 메일 서비스 실행 방지"
     local risk_level="HIGH"
+    local sendmail_cf="/etc/mail/sendmail.cf" file found=false issues=""
 
-    if [ ! -f "/usr/sbin/sendmail" ] && [ ! -f "/usr/lib/sendmail" ]; then
-        log_result "$check_id" "$check_name" "N/A" "[Risk: ${risk_level}] Sendmail is not installed"
-        return
+    for file in /usr/sbin/postsuper /usr/sbin/exiqgrep; do
+        [ -f "$file" ] || continue
+        found=true
+        [ -n "$(find "$file" -perm /001)" ] && issues="${issues}${file} is executable by regular users; "
+    done
+    if [ -f "$sendmail_cf" ]; then
+        found=true
+        grep -Eq '^O PrivacyOptions=.*restrictqrun' "$sendmail_cf" || issues="${issues}restrictqrun is not set in ${sendmail_cf}; "
     fi
 
-    local sendmail_path=""
-    if [ -f "/usr/sbin/sendmail" ]; then
-        sendmail_path="/usr/sbin/sendmail"
-    elif [ -f "/usr/lib/sendmail" ]; then
-        sendmail_path="/usr/lib/sendmail"
-    fi
-
-    local owner
-    owner=$(stat -c %U "$sendmail_path" 2>/dev/null)
-    local perm
-    perm=$(stat -c %a "$sendmail_path" 2>/dev/null)
-
-    local fail_reasons=""
-
-    if [ "$owner" != "root" ]; then
-        fail_reasons="${fail_reasons}owner is ${owner} (should be root), "
-    fi
-
-    local first_digit=${perm:0:1}
-    if [ "$first_digit" == "4" ]; then
-        log_result "$check_id" "$check_name" "PASS" "[Risk: ${risk_level}] Sendmail has SUID bit (${perm}) - review if necessary"
-    elif [ "$perm" -le 755 ]; then
-        log_result "$check_id" "$check_name" "PASS" "[Risk: ${risk_level}] Owner: ${owner}, Permission: ${perm}"
+    if [ "$found" = false ]; then
+        log_result "$check_id" "$check_name" "N/A" "[Risk: ${risk_level}] Mail service is not installed"
+    elif [ -z "$issues" ]; then
+        log_result "$check_id" "$check_name" "PASS" "[Risk: ${risk_level}] Regular users cannot run mail queue commands"
     else
-        fail_reasons="${fail_reasons}permission is ${perm} (too permissive)"
-        log_result "$check_id" "$check_name" "FAIL" "[Risk: ${risk_level}] ${fail_reasons}"
+        log_result "$check_id" "$check_name" "FAIL" "[Risk: ${risk_level}] ${issues}"
     fi
 }
 latest_check_u47() {
@@ -4550,6 +4415,17 @@ latest_check_u47() {
 
     local sendmail_mc="/etc/mail/sendmail.mc"
     local sendmail_cf="/etc/mail/sendmail.cf"
+
+    if [ -f /etc/postfix/main.cf ] && command -v postconf &>/dev/null; then
+        if postconf -xh mynetworks 2>/dev/null | grep -Eq '(^|[[:space:],])(0\.0\.0\.0/0|\[?::\]?/0)'; then
+            log_result "$check_id" "$check_name" "FAIL" "[Risk: ${risk_level}] Postfix mynetworks allows every host"
+        elif postconf -xh smtpd_relay_restrictions smtpd_recipient_restrictions 2>/dev/null | grep -Eq '(reject|defer)_unauth_destination'; then
+            log_result "$check_id" "$check_name" "PASS" "[Risk: ${risk_level}] Postfix rejects relay to unauthorized destinations"
+        else
+            log_result "$check_id" "$check_name" "FAIL" "[Risk: ${risk_level}] Postfix relay restriction is not configured"
+        fi
+        return
+    fi
 
     if [ ! -f "$sendmail_mc" ] && [ ! -f "$sendmail_cf" ]; then
         log_result "$check_id" "$check_name" "N/A" "[Risk: ${risk_level}] Sendmail configuration files not found"
@@ -4587,30 +4463,26 @@ latest_check_u48() {
     local check_id="U-48"
     local check_name="expn, vrfy 명령어 제한"
     local risk_level="MEDIUM"
+    local sendmail_cf="/etc/mail/sendmail.cf" privacy found=false issues=""
 
-    local sendmail_cf="/etc/mail/sendmail.cf"
-
-    if [ ! -f "$sendmail_cf" ]; then
-        log_result "$check_id" "$check_name" "N/A" "[Risk: ${risk_level}] sendmail.cf file does not exist"
-        return
+    if [ -f /etc/postfix/main.cf ] && command -v postconf &>/dev/null; then
+        found=true
+        [ "$(postconf -h disable_vrfy_command 2>/dev/null)" = "yes" ] || issues="${issues}Postfix disable_vrfy_command is not yes; "
+    fi
+    if [ -f "$sendmail_cf" ]; then
+        found=true
+        privacy=$(grep '^O PrivacyOptions=' "$sendmail_cf")
+        if [[ "$privacy" != *goaway* ]] && { [[ "$privacy" != *noexpn* ]] || [[ "$privacy" != *novrfy* ]]; }; then
+            issues="${issues}noexpn/novrfy is not set in ${sendmail_cf}; "
+        fi
     fi
 
-    local privacy
-    privacy=$(grep -i "PrivacyOptions" "$sendmail_cf" 2>/dev/null)
-
-    if [ -n "$privacy" ]; then
-        local noexpn
-        noexpn=$(echo "$privacy" | grep -i "noexpn")
-        local novrfy
-        novrfy=$(echo "$privacy" | grep -i "novrfy")
-
-        if [ -n "$noexpn" ] && [ -n "$novrfy" ]; then
-            log_result "$check_id" "$check_name" "PASS" "[Risk: ${risk_level}] EXPN and VRFY commands are disabled"
-        else
-            log_result "$check_id" "$check_name" "FAIL" "[Risk: ${risk_level}] EXPN or VRFY commands are not fully disabled"
-        fi
+    if [ "$found" = false ]; then
+        log_result "$check_id" "$check_name" "N/A" "[Risk: ${risk_level}] Mail service is not installed"
+    elif [ -z "$issues" ]; then
+        log_result "$check_id" "$check_name" "PASS" "[Risk: ${risk_level}] EXPN and VRFY commands are restricted"
     else
-        log_result "$check_id" "$check_name" "FAIL" "[Risk: ${risk_level}] PrivacyOptions not configured"
+        log_result "$check_id" "$check_name" "FAIL" "[Risk: ${risk_level}] ${issues}"
     fi
 }
 latest_check_u49() {
@@ -4659,30 +4531,7 @@ latest_check_u50() {
         log_result "$check_id" "$check_name" "FAIL" "[Risk: ${risk_level}] No allow-transfer configuration found"
     fi
 }
-latest_check_u54() {
-    local check_id="U-54"
-    local check_name="암호화되지 않는 FTP 서비스 비활성화"
-    local risk_level="MEDIUM"
-
-    local ftp_services=("vsftpd" "proftpd" "pureftpd")
-    local enabled_services=""
-
-    for service in "${ftp_services[@]}"; do
-        if command -v systemctl &>/dev/null; then
-            local status
-            status=$(systemctl is-enabled "$service" 2>/dev/null)
-            if [ "$status" == "enabled" ]; then
-                enabled_services="${enabled_services}${service}, "
-            fi
-        fi
-    done
-
-    if [ -z "$enabled_services" ]; then
-        log_result "$check_id" "$check_name" "PASS" "[Risk: ${risk_level}] FTP service is disabled or not installed"
-    else
-        log_result "$check_id" "$check_name" "FAIL" "[Risk: ${risk_level}] FTP services enabled: ${enabled_services} (use SFTP instead)"
-    fi
-}
+latest_check_u54() { check_services_off "U-54" "암호화되지 않는 FTP 서비스 비활성화" "MEDIUM" vsftpd proftpd pure-ftpd; }
 latest_check_u55() {
     local check_id="U-55"
     local check_name="FTP 계정 Shell 제한"
@@ -4747,7 +4596,8 @@ latest_check_u62() {
     for msg_file in "${message_files[@]}"; do
         [ -f "$msg_file" ] || continue
         local content
-        content=$(grep -v "^$" "$msg_file" 2>/dev/null)
+        # 배포판 기본 문구(\S, Kernel \r ...)는 경고 메시지로 보지 않는다
+        content=$(grep -vE '^[[:space:]]*$|^\\S$|^Kernel \\r' "$msg_file" 2>/dev/null)
         if [ -n "$content" ]; then
             message_found=true
             break
@@ -4912,7 +4762,7 @@ main() {
         echo ""
         echo "================================================================================"
         echo -e "${GREEN}Assessment completed.${NC}"
-        echo "Result file: ${SCRIPT_DIR}/${RESULT_FILE}"
+        echo "Result file: $(readlink -f "$RESULT_FILE")"
         echo "================================================================================"
     fi
 }

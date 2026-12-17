@@ -25,7 +25,7 @@
 ./linux_vuln_check.sh -v
 ./linux_vuln_check.sh --help
 sudo ./linux_vuln_check.sh
-sudo ./linux_vuln_check.sh --output hostname_YYMMDD_hhmmss_result.txt
+sudo ./linux_vuln_check.sh --output result_hostname_IP_YYMMDD.txt
 sudo ./linux_vuln_check.sh --quiet --no-color
 ```
 
@@ -56,8 +56,8 @@ For more information, see CHANGELOG.md
 
 ```bash
 sudo ./linux_vuln_fix.sh
-sudo ./linux_vuln_fix.sh -f hostname_YYMMDD_hhmmss_result.txt
-sudo ./linux_vuln_fix.sh --file hostname_YYMMDD_hhmmss_result.txt
+sudo ./linux_vuln_fix.sh -f result_hostname_IP_YYMMDD.txt
+sudo ./linux_vuln_fix.sh --file result_hostname_IP_YYMMDD.txt
 ./linux_vuln_fix.sh --help
 ./linux_vuln_fix.sh -h
 ./linux_vuln_fix.sh --output hostname_YYMMDD_hhmmss_fix_result.txt
@@ -157,11 +157,15 @@ MYSQL_PASSWORD=password ./db_vuln_fix.sh -u root
 
 ### 3.1 OS 점검 결과
 
-파일명:
+파일명 (실행한 디렉토리에 저장):
 
 ```text
-hostname_YYMMDD_hhmmss_result.txt
+result_hostname_IP_YYMMDD.txt
 ```
+
+- 같은 이름의 파일이 있으면 `result_hostname_IP_YYMMDD_hhmmss.txt`로 저장합니다.
+- `linux_vuln_fix.sh`는 `-f`가 없으면 현재 디렉토리에서 같은 호스트명과 IP의 최신 결과 파일을 사용하고, 없으면 점검을 먼저 실행합니다.
+- `-f`로 지정한 파일이 없거나, 점검이 중단되어 `Assessment Completed:` 줄이 없는 결과 파일이면 오류로 종료합니다.
 
 헤더 주요 필드:
 

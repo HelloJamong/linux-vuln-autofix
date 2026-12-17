@@ -43,7 +43,7 @@ sudo ./linux_vuln_check.sh --quiet --no-color
 출력 파일:
 
 ```text
-hostname_YYMMDD_hhmmss_result.txt
+result_hostname_IP_YYMMDD.txt
 ```
 
 ## OS 취약점 조치
@@ -55,16 +55,16 @@ hostname_YYMMDD_hhmmss_result.txt
 sudo ./linux_vuln_fix.sh --dry-run
 
 # 기존 점검 결과 파일로 조치 계획 생성
-sudo ./linux_vuln_fix.sh --dry-run -f hostname_YYMMDD_hhmmss_result.txt
+sudo ./linux_vuln_fix.sh --dry-run -f result_hostname_IP_YYMMDD.txt
 
-# 실제 조치 실행
+# 실제 조치 실행 (현재 디렉토리에 있는 이 서버의 최신 점검 결과 사용, 없으면 점검 먼저 실행)
 sudo ./linux_vuln_fix.sh
 ```
 
 주요 옵션:
 
 ```bash
-sudo ./linux_vuln_fix.sh -f hostname_YYMMDD_hhmmss_result.txt
+sudo ./linux_vuln_fix.sh -f result_hostname_IP_YYMMDD.txt
 sudo ./linux_vuln_fix.sh --output fix_result.txt
 sudo ./linux_vuln_fix.sh --dry-run --quiet --no-color
 ./linux_vuln_fix.sh --help
@@ -81,7 +81,16 @@ hostname_YYMMDD_hhmmss_fix_result.txt
 
 ```text
 /var/backup/security_fix_YYMMDD_hhmmss/
+├── etc/...            # 변경 전 원본 (원래 경로 유지)
+└── permissions.txt    # 변경 전 권한과 소유자
 ```
+
+조치 전 확인 사항:
+
+- root SSH 차단(U-01)과 `su` 제한(U-06)은 SSH 접속이 가능한 `wheel` 계정이 있을 때만 적용됩니다. 없으면 `MANUAL`로 기록됩니다.
+- 켜져 있는 FTP, SNMP, TFTP, Telnet 서비스는 중지됩니다. 사용 중이면 `--dry-run`으로 먼저 확인하세요.
+- NFS, autofs, NIS, rpcbind는 사용 중인 흔적이 있으면 중지하지 않고 수동 확인으로 남깁니다.
+- U-37 조치 후에는 일반 사용자가 `crontab`, `at` 명령을 사용할 수 없습니다.
 
 ## MySQL/MariaDB 취약점 점검
 

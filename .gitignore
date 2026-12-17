@@ -4,6 +4,7 @@
 /tasks/
 
 # Vulnerability check script results
+result_*.txt
 *_result.txt
 *_mysql_result.txt
 *_fix_result.txt

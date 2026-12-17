@@ -30,10 +30,10 @@ jobs:
           VERSION=${{ steps.version.outputs.version }}
 
           # 각 스크립트의 VERSION 변수 업데이트
-          sed -i "s/VERSION=\".*\"/VERSION=\"$VERSION\"/" linux_vuln_check.sh
-          sed -i "s/VERSION=\".*\"/VERSION=\"$VERSION\"/" linux_vuln_fix.sh
-          sed -i "s/VERSION=\".*\"/VERSION=\"$VERSION\"/" db_vuln_check.sh
-          sed -i "s/VERSION=\".*\"/VERSION=\"$VERSION\"/" db_vuln_fix.sh
+          sed -i "s/^VERSION=\".*\"/VERSION=\"$VERSION\"/" linux_vuln_check.sh
+          sed -i "s/^VERSION=\".*\"/VERSION=\"$VERSION\"/" linux_vuln_fix.sh
+          sed -i "s/^VERSION=\".*\"/VERSION=\"$VERSION\"/" db_vuln_check.sh
+          sed -i "s/^VERSION=\".*\"/VERSION=\"$VERSION\"/" db_vuln_fix.sh
 
           # 각 스크립트 헤더의 버전 주석 업데이트
           sed -i "s/# 버전: .*/# 버전: $VERSION/" linux_vuln_check.sh
